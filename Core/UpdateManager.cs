@@ -45,7 +45,7 @@ namespace LJTrainer.Core
                 }
             }
             catch { }
-            return "v1.1.7";
+            return "v1.2.0";
         }
 
         private static readonly HttpClient _apiClient = CreateClient(TimeSpan.FromSeconds(10));
