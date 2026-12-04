@@ -32,7 +32,7 @@ namespace LJTrainer.Core
 
             if (string.IsNullOrEmpty(targetSid))
             {
-                onCompleted?.Invoke(false, "SteamID64 не найден. Введите SteamID в профиле или запустите CS2.");
+                onCompleted?.Invoke(false, Loc.T("SteamID64 not found. Enter SteamID in Profile or launch CS2.", "SteamID64 не найден. Введите SteamID в профиле или запустите CS2."));
                 return;
             }
 
@@ -41,7 +41,7 @@ namespace LJTrainer.Core
 
             IsSyncing = true;
             LastSyncSuccess = false;
-            SyncStatusMessage = "Подключение к Cybershoke.net...";
+            SyncStatusMessage = Loc.T("Connecting to Cybershoke.net...", "Подключение к Cybershoke.net...");
             SyncStartTime = Raylib.GetTime();
 
             _syncThread = new Thread(() => RunSync(targetSid, onCompleted));
@@ -103,7 +103,7 @@ namespace LJTrainer.Core
                 {
                     try
                     {
-                        SyncStatusMessage = "Инициализация движка Edge...";
+                        SyncStatusMessage = Loc.T("Initializing Edge engine...", "Инициализация движка Edge...");
                         string userData = Path.Combine(
                             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                             "LJTrainer", "WebView2Profile");
@@ -115,11 +115,11 @@ namespace LJTrainer.Core
                         wv.Settings.IsScriptEnabled = true;
                         wv.Settings.AreDefaultScriptDialogsEnabled = false;
 
-                        SyncStatusMessage = "Загрузка профиля Cybershoke...";
+                        SyncStatusMessage = Loc.T("Loading Cybershoke profile...", "Загрузка профиля Cybershoke...");
 
                         webView.NavigationCompleted += (s2, e2) =>
                         {
-                            SyncStatusMessage = "Чтение данных рекордов...";
+                            SyncStatusMessage = Loc.T("Reading jump records...", "Чтение данных рекордов...");
 
                             // UI Thread Timer: avoids background thread cross-apartment errors
                             readTimer = new System.Windows.Forms.Timer { Interval = 2500 };
@@ -139,7 +139,7 @@ namespace LJTrainer.Core
                                     if (!string.IsNullOrWhiteSpace(text) && text.Length > 30)
                                     {
                                         var (ok, summary) = UserProfile.Instance.Cybershoke.ImportFromText(text);
-                                        Finish(true, ok ? summary : "Данные успешно синхронизированы");
+                                        Finish(true, ok ? summary : Loc.T("Data synced successfully", "Данные успешно синхронизированы"));
                                     }
                                     else
                                     {
@@ -197,7 +197,7 @@ namespace LJTrainer.Core
         {
             try
             {
-                SyncStatusMessage = "HTTP запрос к Cybershoke...";
+                SyncStatusMessage = Loc.T("HTTP request to Cybershoke...", "HTTP запрос к Cybershoke...");
                 using var client = new HttpClient();
                 client.DefaultRequestHeaders.Add("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36");
                 client.DefaultRequestHeaders.Add("Accept-Language", "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7");
@@ -213,16 +213,16 @@ namespace LJTrainer.Core
                     cleanText = System.Net.WebUtility.HtmlDecode(cleanText);
 
                     var (ok, summary) = UserProfile.Instance.Cybershoke.ImportFromText(cleanText);
-                    finish(ok, ok ? summary : "Данные получены");
+                    finish(ok, ok ? summary : Loc.T("Data received", "Данные получены"));
                 }
                 else
                 {
-                    finish(false, $"Cybershoke HTTP статус: {(int)response.StatusCode}");
+                    finish(false, Loc.T($"Cybershoke HTTP status: {(int)response.StatusCode}", $"Cybershoke HTTP статус: {(int)response.StatusCode}"));
                 }
             }
             catch (Exception ex)
             {
-                finish(false, $"Ошибка синхронизации: {ex.Message}");
+                finish(false, Loc.T($"Sync error: {ex.Message}", $"Ошибка синхронизации: {ex.Message}"));
             }
         }
     }

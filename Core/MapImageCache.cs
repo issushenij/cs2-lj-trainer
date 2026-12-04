@@ -15,6 +15,7 @@ namespace LJTrainer.Core
         private static readonly string CacheDir = Path.Combine(AppContext.BaseDirectory, "cache", "maps");
         private static readonly ConcurrentDictionary<string, Texture2D?> _textureCache = new(StringComparer.OrdinalIgnoreCase);
         private static readonly ConcurrentDictionary<string, bool> _pendingDownloads = new(StringComparer.OrdinalIgnoreCase);
+        private static readonly ConcurrentDictionary<string, byte> _queuedMainThreadLoads = new(StringComparer.OrdinalIgnoreCase);
         private static readonly ConcurrentQueue<(string MapName, string FilePath)> _texturesToLoadOnMainThread = new();
         private static readonly HttpClient _httpClient;
 
@@ -29,15 +30,19 @@ namespace LJTrainer.Core
             }
             catch { }
 
-            var handler = new HttpClientHandler
-            {
-                ServerCertificateCustomValidationCallback = (_, _, _, _) => true
-            };
-            _httpClient = new HttpClient(handler)
+            _httpClient = new HttpClient
             {
                 Timeout = TimeSpan.FromSeconds(8)
             };
             _httpClient.DefaultRequestHeaders.UserAgent.ParseAdd("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36");
+        }
+
+        private static void EnqueueMainThreadLoad(string cleanName, string filePath)
+        {
+            if (_queuedMainThreadLoads.TryAdd(cleanName, 0))
+            {
+                _texturesToLoadOnMainThread.Enqueue((cleanName, filePath));
+            }
         }
 
         public static void UpdateMainThread()
@@ -46,6 +51,7 @@ namespace LJTrainer.Core
             int loadedThisFrame = 0;
             while (_texturesToLoadOnMainThread.TryDequeue(out var item) && loadedThisFrame < 4)
             {
+                _queuedMainThreadLoads.TryRemove(item.MapName, out _);
                 if (_textureCache.ContainsKey(item.MapName)) continue;
 
                 if (File.Exists(item.FilePath))
@@ -78,16 +84,25 @@ namespace LJTrainer.Core
         {
             if (string.IsNullOrWhiteSpace(mapName)) return null;
 
-            string cleanName = mapName.Trim().ToLowerInvariant();
+            // Sanitize map name strictly to prevent path traversal
+            string cleanName = Regex.Replace(mapName.Trim().ToLowerInvariant(), @"[^a-z0-9_\-]", "");
+            if (string.IsNullOrEmpty(cleanName)) return null;
+
             if (_textureCache.TryGetValue(cleanName, out var tex))
             {
                 return tex;
             }
 
-            string filePath = Path.Combine(CacheDir, $"{cleanName}.jpg");
-            if (File.Exists(filePath))
+            string jpgPath = Path.Combine(CacheDir, $"{cleanName}.jpg");
+            string pngPath = Path.Combine(CacheDir, $"{cleanName}.png");
+            if (File.Exists(jpgPath))
             {
-                _texturesToLoadOnMainThread.Enqueue((cleanName, filePath));
+                EnqueueMainThreadLoad(cleanName, jpgPath);
+                return null;
+            }
+            if (File.Exists(pngPath))
+            {
+                EnqueueMainThreadLoad(cleanName, pngPath);
                 return null;
             }
 
@@ -96,13 +111,14 @@ namespace LJTrainer.Core
             {
                 Task.Run(async () =>
                 {
+                    string? downloadedPath = null;
                     try
                     {
                         // Tier 1: Query kztimerglobal API for workshop URL
                         try
                         {
                             string apiUrl = $"https://kztimerglobal.com/api/v2/maps/name/{cleanName}";
-                            var apiResp = await _httpClient.GetAsync(apiUrl);
+                            using var apiResp = await _httpClient.GetAsync(apiUrl);
                             if (apiResp.IsSuccessStatusCode)
                             {
                                 string jsonStr = await apiResp.Content.ReadAsStringAsync();
@@ -116,7 +132,7 @@ namespace LJTrainer.Core
                                         if (mMatch.Success)
                                         {
                                             string wsPageUrl = $"https://steamcommunity.com/sharedfiles/filedetails/?id={mMatch.Groups[1].Value}";
-                                            var pageResp = await _httpClient.GetAsync(wsPageUrl);
+                                            using var pageResp = await _httpClient.GetAsync(wsPageUrl);
                                             if (pageResp.IsSuccessStatusCode)
                                             {
                                                 string html = await pageResp.Content.ReadAsStringAsync();
@@ -129,9 +145,10 @@ namespace LJTrainer.Core
                                                 if (imgMatch.Success)
                                                 {
                                                     string imgUrl = imgMatch.Groups[1].Value.Replace("&amp;", "&");
-                                                    if (await TryDownloadImageAsync(imgUrl, filePath))
+                                                    downloadedPath = await TryDownloadImageAsync(imgUrl, cleanName);
+                                                    if (downloadedPath != null)
                                                     {
-                                                        _texturesToLoadOnMainThread.Enqueue((cleanName, filePath));
+                                                        EnqueueMainThreadLoad(cleanName, downloadedPath);
                                                         return;
                                                     }
                                                 }
@@ -147,7 +164,7 @@ namespace LJTrainer.Core
                         try
                         {
                             string searchUrl = $"https://steamcommunity.com/workshop/browse/?appid=730&searchtext={cleanName}";
-                            var sResp = await _httpClient.GetAsync(searchUrl);
+                            using var sResp = await _httpClient.GetAsync(searchUrl);
                             if (sResp.IsSuccessStatusCode)
                             {
                                 string html = await sResp.Content.ReadAsStringAsync();
@@ -158,9 +175,10 @@ namespace LJTrainer.Core
                                 if (match.Success)
                                 {
                                     string imgUrl = match.Groups[1].Value.Replace("&amp;", "&");
-                                    if (await TryDownloadImageAsync(imgUrl, filePath))
+                                    downloadedPath = await TryDownloadImageAsync(imgUrl, cleanName);
+                                    if (downloadedPath != null)
                                     {
-                                        _texturesToLoadOnMainThread.Enqueue((cleanName, filePath));
+                                        EnqueueMainThreadLoad(cleanName, downloadedPath);
                                         return;
                                     }
                                 }
@@ -179,14 +197,21 @@ namespace LJTrainer.Core
 
                         foreach (var url in candidateUrls)
                         {
-                            if (await TryDownloadImageAsync(url, filePath))
+                            downloadedPath = await TryDownloadImageAsync(url, cleanName);
+                            if (downloadedPath != null)
                             {
-                                _texturesToLoadOnMainThread.Enqueue((cleanName, filePath));
+                                EnqueueMainThreadLoad(cleanName, downloadedPath);
                                 return;
                             }
                         }
+
+                        // Cache negative result so missing map thumbnails do not trigger infinite 144 FPS HTTP retry storms
+                        _textureCache.TryAdd(cleanName, null);
                     }
-                    catch { }
+                    catch
+                    {
+                        _textureCache.TryAdd(cleanName, null);
+                    }
                     finally
                     {
                         _pendingDownloads.TryRemove(cleanName, out _);
@@ -197,11 +222,11 @@ namespace LJTrainer.Core
             return null;
         }
 
-        private static async Task<bool> TryDownloadImageAsync(string url, string targetPath)
+        private static async Task<string?> TryDownloadImageAsync(string url, string cleanName)
         {
             try
             {
-                var resp = await _httpClient.GetAsync(url);
+                using var resp = await _httpClient.GetAsync(url);
                 if (resp.IsSuccessStatusCode)
                 {
                     var bytes = await resp.Content.ReadAsByteArrayAsync();
@@ -211,14 +236,18 @@ namespace LJTrainer.Core
                         bool isPng = bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47;
                         if (isJpg || isPng)
                         {
-                            await File.WriteAllBytesAsync(targetPath, bytes);
-                            return true;
+                            string ext = isPng ? ".png" : ".jpg";
+                            string finalPath = Path.Combine(CacheDir, $"{cleanName}{ext}");
+                            string tmpPath = finalPath + ".tmp";
+                            await File.WriteAllBytesAsync(tmpPath, bytes);
+                            File.Move(tmpPath, finalPath, overwrite: true);
+                            return finalPath;
                         }
                     }
                 }
             }
             catch { }
-            return false;
+            return null;
         }
 
         public static void Cleanup()
@@ -231,6 +260,7 @@ namespace LJTrainer.Core
                 }
             }
             _textureCache.Clear();
+            _queuedMainThreadLoads.Clear();
         }
     }
 }

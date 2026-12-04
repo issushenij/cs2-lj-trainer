@@ -18,6 +18,7 @@ namespace LJTrainer.Core
     public class UserProfile
     {
         private static readonly string ProfileFilePath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "user_profile.json");
+        private static readonly object _saveLock = new();
         public static UserProfile Instance { get; set; } = new();
 
         public int TotalStrafes { get; set; } = 0;
@@ -72,16 +73,24 @@ namespace LJTrainer.Core
                     }
                 }
 
+                Instance.Cybershoke ??= new CybershokeKzProfile();
+                Instance.RecentSessions ??= new List<ProfileSessionRecord>();
+                Instance.Cybershoke.CompletedMaps ??= new List<KzMapRecord>();
+                Instance.Cybershoke.RankHistory ??= new List<RankHistoryRecord>();
+                Instance.Cybershoke.PBHistory ??= new List<PBHistoryRecord>();
+                Instance.Cybershoke.JumpHistoryPerType ??= new Dictionary<string, List<CS2ConsoleEvent>>();
+                Instance.Cybershoke.PBs ??= new Dictionary<string, JumpTypePB>();
+
                 // Sanitize nickname from any corrupted mojibake
                 Instance.Cybershoke.CybershokeNick = CS2ConfigImporter.SanitizeNick(Instance.Cybershoke.CybershokeNick);
 
-                // Auto-detect local Steam PersonaName & SteamID if not set, default, or was corrupted
+                // Auto-detect local Steam PersonaName & SteamID if not set, default, or contains replacement/mojibake chars
                 if (string.IsNullOrEmpty(Instance.Cybershoke.CybershokeNick) || 
                     Instance.Cybershoke.CybershokeNick == "Player" || 
                     Instance.Cybershoke.CybershokeNick == "CS2_Player" ||
-                    Instance.Cybershoke.CybershokeNick.Contains("Ð") ||
-                    Instance.Cybershoke.CybershokeNick.Contains("Ñ") ||
-                    Instance.Cybershoke.CybershokeNick.Contains("?"))
+                    Instance.Cybershoke.CybershokeNick.Contains('\uFFFD') ||
+                    Instance.Cybershoke.CybershokeNick.Contains('Ð') ||
+                    Instance.Cybershoke.CybershokeNick.Contains('Ñ'))
                 {
                     string? detectedSteamNick = CS2ConfigImporter.DetectLocalSteamPersonaName();
                     if (!string.IsNullOrEmpty(detectedSteamNick))
@@ -99,50 +108,59 @@ namespace LJTrainer.Core
                     }
                 }
 
-                // Reconstruct live recent jump buffer from persistent storage
+                // Reconstruct live recent jump buffer and migrate/separate Distance vs Block PB history
                 Instance.Cybershoke.ReconstructRecentJumps();
+                Instance.Cybershoke.SanitizeAndMigratePBHistory();
                 CS2ConsoleWatcher.InitializeFromProfile(Instance.Cybershoke);
-
-                if (Instance.Cybershoke.RankHistory == null)
-                {
-                    Instance.Cybershoke.RankHistory = new List<RankHistoryRecord>();
-                }
-                else
-                {
-                    // Purge any legacy mock records permanently
-                    Instance.Cybershoke.RankHistory.RemoveAll(r => 
-                        r.HighlightMap.Contains("сезон") || 
-                        r.HighlightMap.Contains("Старт") ||
-                        r.RankPosition == 950 ||
-                        r.RankPosition == 810 ||
-                        r.RankPosition == 720 ||
-                        r.RankPosition == 685 ||
-                        r.RankPosition == 643);
-                }
-
-                if (Instance.Cybershoke.PBHistory == null)
-                {
-                    Instance.Cybershoke.PBHistory = new List<PBHistoryRecord>();
-                }
-                else
-                {
-                    // Purge legacy mock jumps
-                    Instance.Cybershoke.PBHistory.RemoveAll(j => j.MapName == "kz_gfy_final");
-                }
             }
-            catch { }
+            catch
+            {
+                Instance.Cybershoke ??= new CybershokeKzProfile();
+                Instance.RecentSessions ??= new List<ProfileSessionRecord>();
+            }
         }
 
 
+        private static readonly JsonSerializerOptions CompactJsonOptions = new() { WriteIndented = false };
+        private static int _pendingAsyncSave = 0;
+
+        /// <summary>
+        /// Schedules a non-blocking, debounced background disk save so capturing a new jump in CS2
+        /// NEVER stalls the main thread or causes an FPS stutter in-game.
+        /// </summary>
+        public static void SaveAsyncDebounced()
+        {
+            if (System.Threading.Interlocked.Exchange(ref _pendingAsyncSave, 1) != 0)
+                return;
+
+            System.Threading.Tasks.Task.Run(async () =>
+            {
+                try
+                {
+                    await System.Threading.Tasks.Task.Delay(2500);
+                    System.Threading.Interlocked.Exchange(ref _pendingAsyncSave, 0);
+                    Save();
+                }
+                catch
+                {
+                    System.Threading.Interlocked.Exchange(ref _pendingAsyncSave, 0);
+                }
+            });
+        }
+
         public static void Save()
         {
-            try
+            lock (_saveLock)
             {
-                var options = new JsonSerializerOptions { WriteIndented = true };
-                string json = JsonSerializer.Serialize(Instance, options);
-                File.WriteAllText(ProfileFilePath, json);
+                try
+                {
+                    string json = JsonSerializer.Serialize(Instance, CompactJsonOptions);
+                    string tmpPath = ProfileFilePath + ".tmp";
+                    File.WriteAllText(tmpPath, json);
+                    File.Move(tmpPath, ProfileFilePath, overwrite: true);
+                }
+                catch { }
             }
-            catch { }
         }
 
         public void RecordStrafe(bool isRight, float syncPct, float angleDeg, float overlapMs, float deadAirMs, float badAnglePct, float durMs, int curStreak)
@@ -150,7 +168,7 @@ namespace LJTrainer.Core
             TotalStrafes++;
             if (curStreak > BestStreak) BestStreak = curStreak;
 
-            float alpha = TotalStrafes < 50 ? 0.20f : 0.04f;
+            float alpha = TotalStrafes == 1 ? 1.0f : (TotalStrafes < 50 ? 0.20f : 0.04f);
 
             // Overall lifetime averages
             LifetimeAvgSync += (syncPct - LifetimeAvgSync) * alpha;
@@ -163,18 +181,20 @@ namespace LJTrainer.Core
             if (isRight)
             {
                 RightStrafesCount++;
-                RightAvgSync += (syncPct - RightAvgSync) * alpha;
-                RightAvgAngle += (angleDeg - RightAvgAngle) * alpha;
-                RightAvgOverlap += (overlapMs - RightAvgOverlap) * alpha;
-                RightAvgDurationMs += (durMs - RightAvgDurationMs) * alpha;
+                float rAlpha = RightStrafesCount == 1 ? 1.0f : alpha;
+                RightAvgSync += (syncPct - RightAvgSync) * rAlpha;
+                RightAvgAngle += (angleDeg - RightAvgAngle) * rAlpha;
+                RightAvgOverlap += (overlapMs - RightAvgOverlap) * rAlpha;
+                RightAvgDurationMs += (durMs - RightAvgDurationMs) * rAlpha;
             }
             else
             {
                 LeftStrafesCount++;
-                LeftAvgSync += (syncPct - LeftAvgSync) * alpha;
-                LeftAvgAngle += (angleDeg - LeftAvgAngle) * alpha;
-                LeftAvgOverlap += (overlapMs - LeftAvgOverlap) * alpha;
-                LeftAvgDurationMs += (durMs - LeftAvgDurationMs) * alpha;
+                float lAlpha = LeftStrafesCount == 1 ? 1.0f : alpha;
+                LeftAvgSync += (syncPct - LeftAvgSync) * lAlpha;
+                LeftAvgAngle += (angleDeg - LeftAvgAngle) * lAlpha;
+                LeftAvgOverlap += (overlapMs - LeftAvgOverlap) * lAlpha;
+                LeftAvgDurationMs += (durMs - LeftAvgDurationMs) * lAlpha;
             }
 
             // Session graph progression
@@ -223,7 +243,9 @@ namespace LJTrainer.Core
         {
             if (TotalStrafes < 10)
             {
-                return ("Сбор данных...", "Сделайте еще минимум 10-20 стрейфов для точной биомеханической калибровки.", new Color(0, 229, 255, 255));
+                return (Loc.T("Collecting data...", "Сбор данных..."),
+                        Loc.T("Perform at least 10-20 strafes for biomechanical calibration.", "Сделайте еще минимум 10-20 стрейфов для точной биомеханической калибровки."),
+                        new Color(0, 229, 255, 255));
             }
 
             float angleDiff = RightAvgAngle - LeftAvgAngle; // >0 means right wider, <0 means left wider
@@ -234,14 +256,16 @@ namespace LJTrainer.Core
             {
                 if (angleDiff > 0)
                 {
-                    return ("Заваливание вправо (+ размах D)",
-                            $"Мышь перекручивается вправо на {MathF.Abs(angleDiff):F1}° сильнее, чем влево ({RightAvgAngle:F1}° vs {LeftAvgAngle:F1}°). Уменьшите замах руки вправо.",
+                    return (Loc.T("Right drift (+D swing)", "Заваливание вправо (+ размах D)"),
+                            Loc.T($"Mouse overswings right by {MathF.Abs(angleDiff):F1}° vs left ({RightAvgAngle:F1}° vs {LeftAvgAngle:F1}°). Reduce right hand arc.",
+                                  $"Мышь перекручивается вправо на {MathF.Abs(angleDiff):F1}° сильнее, чем влево ({RightAvgAngle:F1}° vs {LeftAvgAngle:F1}°). Уменьшите замах руки вправо."),
                             new Color(255, 171, 0, 255));
                 }
                 else
                 {
-                    return ("Заваливание влево (+ замах A)",
-                            $"Замах мыши влево шире на {MathF.Abs(angleDiff):F1}° ({LeftAvgAngle:F1}° vs {RightAvgAngle:F1}°). Мышь заваливается влево, выравнивайте амплитуду.",
+                    return (Loc.T("Left drift (+A swing)", "Заваливание влево (+ замах A)"),
+                            Loc.T($"Mouse swing left is {MathF.Abs(angleDiff):F1}° wider ({LeftAvgAngle:F1}° vs {RightAvgAngle:F1}°). Even out left/right amplitude.",
+                                  $"Замах мыши влево шире на {MathF.Abs(angleDiff):F1}° ({LeftAvgAngle:F1}° vs {RightAvgAngle:F1}°). Мышь заваливается влево, выравнивайте амплитуду."),
                             new Color(255, 171, 0, 255));
                 }
             }
@@ -250,33 +274,38 @@ namespace LJTrainer.Core
             {
                 if (syncDiff < 0)
                 {
-                    return ("Синхра на D запаздывает",
-                            $"Синхронизация клавиши D ({RightAvgSync:F0}%) на {MathF.Abs(syncDiff):F0}% ниже, чем на A ({LeftAvgSync:F0}%). Нажимайте D мгновенно при развороте мыши вправо.",
+                    return (Loc.T("Late D key sync", "Синхра на D запаздывает"),
+                            Loc.T($"D key sync ({RightAvgSync:F0}%) is {MathF.Abs(syncDiff):F0}% lower than A ({LeftAvgSync:F0}%). Press D immediately on right turn.",
+                                  $"Синхронизация клавиши D ({RightAvgSync:F0}%) на {MathF.Abs(syncDiff):F0}% ниже, чем на A ({LeftAvgSync:F0}%). Нажимайте D мгновенно при развороте мыши вправо."),
                             new Color(255, 82, 82, 255));
                 }
                 else
                 {
-                    return ("Синхра на A запаздывает",
-                            $"Синхронизация клавиши A ({LeftAvgSync:F0}%) на {MathF.Abs(syncDiff):F0}% ниже, чем на D ({RightAvgSync:F0}%). Левая клавиша нажимается с задержкой.",
+                    return (Loc.T("Late A key sync", "Синхра на A запаздывает"),
+                            Loc.T($"A key sync ({LeftAvgSync:F0}%) is {MathF.Abs(syncDiff):F0}% lower than D ({RightAvgSync:F0}%). Left key is pressed late.",
+                                  $"Синхронизация клавиши A ({LeftAvgSync:F0}%) на {MathF.Abs(syncDiff):F0}% ниже, чем на D ({RightAvgSync:F0}%). Левая клавиша нажимается с задержкой."),
                             new Color(255, 82, 82, 255));
                 }
             }
 
             if (overlapDiff > 6.0f)
             {
-                return ("Залипание A при переходе на D",
-                        $"Клавиша A отпускается с задержкой (+{overlapDiff:F0}мс Overlap), блокируя разгон вправо. Отпускайте A быстрее.",
+                return (Loc.T("Sticky A into D", "Залипание A при переходе на D"),
+                        Loc.T($"A key releases late (+{overlapDiff:F0}ms overlap), blocking right acceleration. Release A faster.",
+                              $"Клавиша A отпускается с задержкой (+{overlapDiff:F0}мс Overlap), блокируя разгон вправо. Отпускайте A быстрее."),
                         new Color(255, 171, 0, 255));
             }
             if (overlapDiff < -6.0f)
             {
-                return ("Залипание D при переходе на A",
-                        $"Клавиша D отпускается с задержкой (+{MathF.Abs(overlapDiff):F0}мс Overlap), блокируя разгон влево. Отпускайте D быстрее.",
+                return (Loc.T("Sticky D into A", "Залипание D при переходе на A"),
+                        Loc.T($"D key releases late (+{MathF.Abs(overlapDiff):F0}ms overlap), blocking left acceleration. Release D faster.",
+                              $"Клавиша D отпускается с задержкой (+{MathF.Abs(overlapDiff):F0}мс Overlap), блокируя разгон влево. Отпускайте D быстрее."),
                         new Color(255, 171, 0, 255));
             }
 
-            return ("Идеальный баланс симметрии",
-                    "Траектории влево и вправо сбалансированы. Размах руки и тайминги нажатий практически идентичны!",
+            return (Loc.T("Balanced symmetry", "Идеальный баланс симметрии"),
+                    Loc.T("Left and right trajectories are balanced. Hand sweep and key timings match closely.",
+                          "Траектории влево и вправо сбалансированы. Размах руки и тайминги нажатий практически идентичны!"),
                     new Color(0, 230, 118, 255));
         }
 

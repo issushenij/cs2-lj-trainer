@@ -19,156 +19,154 @@ namespace LJTrainer.UI
                 return;
             }
 
-            int contentY = y + 36;
+            float scale = MathF.Min(Math.Clamp(AppConfig.Instance.UiScale, 0.8f, 1.6f), 1.3f);
+            Theme.BeginClip(x + 2, y + 16, width - 4, height - 18);
+
+            int contentY = y + (int)(26 * scale);
 
             // Tier Banner & Summary
             Color tierCol = Theme.GetTierColor(result.Tier);
             string mainStat = $"{result.Distance:F2}u";
-            Theme.DrawDisplayText(mainStat, x + 15, contentY, 32, Theme.NeonCyan);
+            Theme.DrawDisplayText(mainStat, x + 15, contentY, 26, Theme.NeonCyan);
 
-            int distWidth = Theme.MeasureDisplayText(mainStat, 32);
-            Raylib.DrawRectangle(x + 25 + distWidth, contentY + 2, 120, 26, new Color(tierCol.R, tierCol.G, tierCol.B, (byte)35));
-            Raylib.DrawRectangleLines(x + 25 + distWidth, contentY + 2, 120, 26, tierCol);
-            
+            int distWidth = Theme.MeasureDisplayText(mainStat, 26);
             string tierText = $"[ {result.Tier.ToUpperInvariant()} ]";
-            int tw = Theme.MeasureText(tierText, 12);
-            Theme.DrawText(tierText, x + 25 + distWidth + (120 - tw) / 2, contentY + 7, 12, tierCol);
+            int tw = Theme.MeasureText(tierText, 11);
+            int badgeW = tw + 18;
+            int badgeH = Theme.GetScaledFontSize(11) + 10;
+            Raylib.DrawRectangle(x + 25 + distWidth, contentY + 2, badgeW, badgeH, new Color(tierCol.R, tierCol.G, tierCol.B, (byte)35));
+            Raylib.DrawRectangleLines(x + 25 + distWidth, contentY + 2, badgeW, badgeH, tierCol);
+            Theme.DrawText(tierText, x + 25 + distWidth + (badgeW - tw) / 2, contentY + 2 + (badgeH - Theme.GetScaledFontSize(11)) / 2, 11, tierCol);
 
             // Sub-header stats row
-            contentY += 32;
+            contentY += Theme.GetScaledFontSize(26) + 8;
             string overviewLine1 = $"ENGINE: {AppConfig.Instance.Mode} // STRAFES: {result.StrafeCount} // SYNC: {result.AvgSync:F1}% // PRE: {result.PreSpeed:F2} u/s // MAX: {result.MaxSpeed:F2} u/s // LOSS: {result.AvgLoss:F2} u/s";
-            Theme.DrawText(overviewLine1, x + 15, contentY, 11, Theme.TextWhite);
+            Theme.DrawText(Theme.TruncateText(overviewLine1, width - 30, 10), x + 15, contentY, 10, Theme.TextWhite);
 
-            contentY += 18;
-            string wTag = result.W_Released ? "[OK] W-RELEASED" : "[WARN] W-HELD IN AIR";
+            contentY += Theme.GetScaledFontSize(10) + 6;
+            string wTag = result.W_Released ? "[OK] W-RELEASED" : "[WARN] W-HELD";
             Color wCol = result.W_Released ? Theme.NeonGreen : Theme.NeonRed;
-            string overviewLine2 = $"DEV: {result.Deviation:F2}u | AIRPATH: {result.Airpath:F3} | GAIN_EFF: {result.AvgGainEff:F1}% | BAD_ANG: {result.AvgBadAngles:F1}% | OVERLAP: {result.AvgOverlap:F1}% | DEAD_AIR: {result.AvgDeadAir:F1}% | ";
-            Theme.DrawText(overviewLine2, x + 15, contentY, 10, Theme.TextMuted);
-            int line2Width = Theme.MeasureText(overviewLine2, 10);
-            Theme.DrawText(wTag, x + 15 + line2Width, contentY, 10, wCol);
+            string overviewLine2 = $"DEV: {result.Deviation:F2}u | AIRPATH: {result.Airpath:F3} | EFF: {result.AvgGainEff:F1}% | BAD: {result.AvgBadAngles:F1}% | OV: {result.AvgOverlap:F1}% | DA: {result.AvgDeadAir:F1}% ";
+            int wTagW = Theme.MeasureText(wTag, 9);
+            string ov2Fit = Theme.TruncateText(overviewLine2, Math.Max(40, width - 36 - wTagW), 9);
+            Theme.DrawText(ov2Fit, x + 15, contentY, 9, Theme.TextMuted);
+            Theme.DrawText(wTag, x + 18 + Theme.MeasureText(ov2Fit, 9), contentY, 9, wCol);
 
-            // 12-Column Table Headers
-            contentY += 24;
+            // Proportional 13-Column Table Headers
+            contentY += Theme.GetScaledFontSize(9) + 10;
             int tableX = x + 12;
-            int rowHeight = 20;
+            int tableW = Math.Max(100, width - 24);
+            int rowHeight = Math.Max(18, Theme.GetScaledFontSize(9) + 6);
 
-            // Column Widths
-            int[] colW = { 26, 60, 56, 52, 60, 56, 64, 58, 58, 54, 56, 56, 120 };
-            string[] headers = { "#", "SYNC", "GAIN", "LOSS", "MAX", "AIR%", "BAD_ANG", "OVERLAP", "DEAD_AIR", "SWEEP", "AVG_GAIN", "EFF%", "ANG_RATIO" };
+            float[] weights = { 0.04f, 0.08f, 0.075f, 0.07f, 0.075f, 0.07f, 0.08f, 0.075f, 0.075f, 0.08f, 0.075f, 0.075f, 0.13f };
+            string[] headers = { "#", "SYNC", "GAIN", "LOSS", "MAX", "AIR%", "BAD", "OV%", "DA%", "SWEEP", "AVG_G", "EFF%", "ANG_R" };
+            int[] colW = new int[weights.Length];
+            for (int c = 0; c < weights.Length; c++) colW[c] = (int)(tableW * weights[c]);
 
-            // Header Background
-            Raylib.DrawRectangle(tableX, contentY, width - 24, rowHeight, Theme.BgPanel);
-            Raylib.DrawRectangleLines(tableX, contentY, width - 24, rowHeight, Theme.Border);
+            Raylib.DrawRectangle(tableX, contentY, tableW, rowHeight, Theme.BgPanel);
+            Raylib.DrawRectangleLines(tableX, contentY, tableW, rowHeight, Theme.Border);
 
             int cx = tableX + 4;
             for (int c = 0; c < headers.Length; c++)
             {
-                Theme.DrawText(headers[c], cx, contentY + 4, 9, Theme.TextMuted);
+                Theme.DrawText(headers[c], cx, contentY + (rowHeight - Theme.GetScaledFontSize(8)) / 2, 8, Theme.TextMuted);
                 cx += colW[c];
             }
 
-            contentY += 22;
+            contentY += rowHeight + 2;
+            int timelineReserve = Theme.GetScaledFontSize(9) * 3 + 26;
+            int maxTableBottom = y + height - timelineReserve;
 
             // Strafe Rows
-            for (int i = 0; i < result.Strafes.Count; i++)
+            for (int i = 0; i < result.Strafes.Count && contentY + rowHeight <= maxTableBottom; i++)
             {
                 var s = result.Strafes[i];
                 Color rowBg = (i % 2 == 0) ? Theme.BgPanel : Theme.BgDark;
-                Raylib.DrawRectangle(tableX, contentY, width - 24, rowHeight, rowBg);
+                Raylib.DrawRectangle(tableX, contentY, tableW, rowHeight, rowBg);
 
                 cx = tableX + 4;
+                int ty = contentY + (rowHeight - Theme.GetScaledFontSize(9)) / 2;
 
-                // Strafe number with color tag
                 Color strafeColor = Theme.StrafeColors[i % Theme.StrafeColors.Length];
-                Raylib.DrawRectangle(cx + 2, contentY + 6, 3, 8, strafeColor);
-                Theme.DrawText($"{s.Number}", cx + 8, contentY + 3, 10, Theme.TextWhite);
+                Raylib.DrawRectangle(cx + 1, contentY + 5, 3, Math.Max(4, rowHeight - 10), strafeColor);
+                Theme.DrawText($"{s.Number}", cx + 7, ty, 9, Theme.TextWhite);
                 cx += colW[0];
 
-                // Sync
                 Color syncCol = s.Sync >= 85 ? Theme.NeonGreen : (s.Sync >= 70 ? Theme.NeonCyan : (s.Sync >= 50 ? Theme.NeonOrange : Theme.NeonRed));
-                Theme.DrawText($"{s.Sync:F1}%", cx, contentY + 3, 10, syncCol);
+                Theme.DrawText($"{s.Sync:F0}%", cx, ty, 9, syncCol);
                 cx += colW[1];
 
-                // Gain
-                Theme.DrawText($"+{s.Gain:F2}", cx, contentY + 3, 10, Theme.NeonBlue);
+                Theme.DrawText($"+{s.Gain:F1}", cx, ty, 9, Theme.NeonBlue);
                 cx += colW[2];
 
-                // Loss
                 Color lossCol = s.Loss > 0.1f ? Theme.NeonRed : Theme.TextDim;
-                Theme.DrawText($"-{s.Loss:F2}", cx, contentY + 3, 10, lossCol);
+                Theme.DrawText($"-{s.Loss:F1}", cx, ty, 9, lossCol);
                 cx += colW[3];
 
-                // Max Speed
-                Theme.DrawText($"{s.MaxSpeed:F1}", cx, contentY + 3, 10, Theme.TextWhite);
+                Theme.DrawText($"{s.MaxSpeed:F0}", cx, ty, 9, Theme.TextWhite);
                 cx += colW[4];
 
-                // Airtime %
-                Theme.DrawText($"{s.AirtimePct:F1}%", cx, contentY + 3, 10, Theme.TextMuted);
+                Theme.DrawText($"{s.AirtimePct:F0}%", cx, ty, 9, Theme.TextMuted);
                 cx += colW[5];
 
-                // BadAngles %
                 Color badCol = s.BadAnglesPct > 25 ? Theme.NeonRed : (s.BadAnglesPct > 10 ? Theme.NeonOrange : Theme.NeonGreen);
-                Theme.DrawText($"{s.BadAnglesPct:F1}%", cx, contentY + 3, 10, badCol);
+                Theme.DrawText($"{s.BadAnglesPct:F0}%", cx, ty, 9, badCol);
                 cx += colW[6];
 
-                // Overlap %
                 Color overCol = s.OverlapPct > 0 ? Theme.NeonRed : Theme.TextDim;
-                Theme.DrawText($"{s.OverlapPct:F1}%", cx, contentY + 3, 10, overCol);
+                Theme.DrawText($"{s.OverlapPct:F0}%", cx, ty, 9, overCol);
                 cx += colW[7];
 
-                // DeadAir %
                 Color deadCol = s.DeadAirPct > 5 ? Theme.NeonOrange : Theme.TextDim;
-                Theme.DrawText($"{s.DeadAirPct:F1}%", cx, contentY + 3, 10, deadCol);
+                Theme.DrawText($"{s.DeadAirPct:F0}%", cx, ty, 9, deadCol);
                 cx += colW[8];
 
-                // Width (degrees)
-                Theme.DrawText($"{s.WidthDegrees:F1} deg", cx, contentY + 3, 10, Theme.TextWhite);
+                Theme.DrawText($"{s.WidthDegrees:F1}°", cx, ty, 9, Theme.TextWhite);
                 cx += colW[9];
 
-                // AvgGain
-                Theme.DrawText($"{s.AvgGainPerTick:F2}", cx, contentY + 3, 10, Theme.NeonCyan);
+                Theme.DrawText($"{s.AvgGainPerTick:F2}", cx, ty, 9, Theme.NeonCyan);
                 cx += colW[10];
 
-                // GainEff
                 Color effCol = s.GainEff >= 70 ? Theme.NeonGreen : (s.GainEff >= 50 ? Theme.NeonCyan : Theme.NeonOrange);
-                Theme.DrawText($"{s.GainEff:F1}%", cx, contentY + 3, 10, effCol);
+                Theme.DrawText($"{s.GainEff:F0}%", cx, ty, 9, effCol);
                 cx += colW[11];
 
-                // AngRatio (Avg / Med / Min)
-                Theme.DrawText($"{s.AngRatioAvg:+0.00;-0.00;0.00} | {s.AngRatioMed:+0.00;-0.00;0.00}", cx, contentY + 3, 10, Theme.TextMuted);
+                Theme.DrawText($"{s.AngRatioAvg:+0.00;-0.00;0.00}|{s.AngRatioMed:+0.00;-0.00;0.00}", cx, ty, 8, Theme.TextMuted);
 
                 contentY += rowHeight;
             }
 
             // Key Timeline Matrix
-            contentY += 10;
-            Theme.DrawText("KEY TIMELINE MATRIX:", tableX, contentY, 10, Theme.NeonCyan);
-            contentY += 16;
+            contentY += 8;
+            int lineStep = Theme.GetScaledFontSize(9) + 4;
+            Theme.DrawText("KEY TIMELINE MATRIX:", tableX, contentY, 9, Theme.NeonCyan);
+            contentY += lineStep;
 
-            Theme.DrawText("LEFT KEY  (A) | ", tableX, contentY, 10, Theme.TextMuted);
-            int leftLabelW = Theme.MeasureText("LEFT KEY  (A) | ", 10);
-            DrawTimelineText(result.LeftKeyTimeline, tableX + leftLabelW, contentY, 'L', Theme.NeonCyan);
+            string leftLabel = "LEFT  (A) | ";
+            string rightLabel = "RIGHT (D) | ";
+            int lblW = Theme.MeasureText(rightLabel, 9);
+            int maxTimelineW = Math.Max(40, tableW - lblW - 6);
 
-            contentY += 14;
-            Theme.DrawText("RIGHT KEY (D) | ", tableX, contentY, 10, Theme.TextMuted);
-            int rightLabelW = Theme.MeasureText("RIGHT KEY (D) | ", 10);
-            DrawTimelineText(result.RightKeyTimeline, tableX + rightLabelW, contentY, 'R', Theme.NeonOrange);
+            Theme.DrawText(leftLabel, tableX, contentY, 9, Theme.TextMuted);
+            DrawTimelineText(result.LeftKeyTimeline, tableX + lblW, contentY, maxTimelineW, 'L', Theme.NeonCyan);
+
+            contentY += lineStep;
+            Theme.DrawText(rightLabel, tableX, contentY, 9, Theme.TextMuted);
+            DrawTimelineText(result.RightKeyTimeline, tableX + lblW, contentY, maxTimelineW, 'R', Theme.NeonOrange);
+
+            Theme.EndClip();
         }
 
-        private static void DrawTimelineText(string timeline, int x, int y, char keyChar, Color activeColor)
+        private static void DrawTimelineText(string timeline, int x, int y, int maxWidth, char keyChar, Color activeColor)
         {
+            if (string.IsNullOrEmpty(timeline)) return;
+            int step = Math.Max(6, Theme.MeasureText("W", 9));
             int cx = x;
             foreach (char c in timeline)
             {
-                if (c == keyChar)
-                {
-                    Theme.DrawText(c.ToString(), cx, y, 10, activeColor);
-                }
-                else
-                {
-                    Theme.DrawText(".", cx, y, 10, Theme.TextDim);
-                }
-                cx += 8;
+                if (cx + step > x + maxWidth) break;
+                Theme.DrawText(c == keyChar ? c.ToString() : ".", cx, y, 9, c == keyChar ? activeColor : Theme.TextDim);
+                cx += step;
             }
         }
     }

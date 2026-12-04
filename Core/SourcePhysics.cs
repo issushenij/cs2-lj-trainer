@@ -81,7 +81,13 @@ namespace LJTrainer.Core
             AccelerateAir(Vector3 velocity, Vector3 wishDir, float wishSpeed, float accel, float dt, float actualDeltaYawDegrees)
         {
             float oldSpeed = MathF.Sqrt(velocity.X * velocity.X + velocity.Y * velocity.Y);
-            float maxPossibleGain = accel * wishSpeed * dt;
+            float effectiveAccel = MathF.Min(wishSpeed, accel * wishSpeed * dt);
+
+            // Analytical maximum scalar speed gain in Source PM_AirAccelerate:
+            // Optimal dot product currentSpeed = wishSpeed - a -> |v + a*w|^2 = v^2 + 2*a*wishSpeed - a^2
+            float maxPossibleGain = oldSpeed > 0.1f
+                ? MathF.Max(0.0f, MathF.Sqrt(oldSpeed * oldSpeed + 2.0f * effectiveAccel * wishSpeed - effectiveAccel * effectiveAccel) - oldSpeed)
+                : effectiveAccel;
 
             Vector3 vel2D = new(velocity.X, velocity.Y, 0);
             float currentSpeed = Vector3.Dot(vel2D, wishDir);
@@ -100,13 +106,13 @@ namespace LJTrainer.Core
 
             float gain = deltaSpeed > 0 ? deltaSpeed : 0.0f;
             float loss = deltaSpeed < 0 ? MathF.Abs(deltaSpeed) : 0.0f;
-            float gainEff = maxPossibleGain > 0 ? Math.Clamp((gain / maxPossibleGain) * 100.0f, 0.0f, 100.0f) : 0.0f;
+            float gainEff = maxPossibleGain > 0.0001f ? Math.Clamp((gain / maxPossibleGain) * 100.0f, 0.0f, 100.0f) : 0.0f;
 
-            // Optimal Angle calculation:
+            // Optimal Angle calculation (clamped to effectiveAccel for 64-tick CKZ correctness):
             float optDeltaYawDeg = 0.0f;
             if (oldSpeed > 30.0f)
             {
-                optDeltaYawDeg = (accel * wishSpeed * dt / oldSpeed) * (180.0f / MathF.PI);
+                optDeltaYawDeg = (effectiveAccel / oldSpeed) * (180.0f / MathF.PI);
             }
 
             float angRatio = 0.0f;
@@ -118,7 +124,22 @@ namespace LJTrainer.Core
                 angRatio = (absActualTurn - optDeltaYawDeg) / optDeltaYawDeg;
                 angRatio = Math.Clamp(angRatio, -1.0f, 1.0f);
 
-                if (absActualTurn < optDeltaYawDeg * 0.35f || loss > 0.05f)
+                // Check turn alignment: 2D cross product vel x wishDir > 0 means wishDir is LEFT (CCW), < 0 means RIGHT (CW).
+                // With InputManager convention (actualDeltaYawDegrees > 0 = RIGHT, < 0 = LEFT),
+                // turning in the opposite direction of wishDir is a counter-strafe (bad angle).
+                bool wrongTurnDir = false;
+                if (oldSpeed > 30.0f && wishDir != Vector3.Zero && absActualTurn > 0.05f)
+                {
+                    float crossZ = vel2D.X * wishDir.Y - vel2D.Y * wishDir.X;
+                    if (MathF.Abs(crossZ) > 0.1f)
+                    {
+                        bool wishIsRight = crossZ < 0;
+                        bool turnIsRight = actualDeltaYawDegrees > 0;
+                        wrongTurnDir = wishIsRight != turnIsRight;
+                    }
+                }
+
+                if (absActualTurn < optDeltaYawDeg * 0.35f || loss > 0.05f || wrongTurnDir)
                 {
                     isBadAngle = true;
                 }

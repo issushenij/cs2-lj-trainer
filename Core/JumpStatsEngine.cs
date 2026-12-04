@@ -78,16 +78,16 @@ namespace LJTrainer.Core
 
             // Forward flight vector & distance
             float directDistance = Vector2.Distance(new Vector2(startPos.X, startPos.Y), new Vector2(endPos.X, endPos.Y));
-            // Add edge offset adjustment + duck landing adjustment (18 units hitbox bonus if crouched)
+            // Add standard CS2 32-unit player bounding box width + landing crouch reach bonus
             bool crouchedAtLanding = samples[^1].KeyCrouch;
-            float duckBonus = crouchedAtLanding ? 2.5f : 0.0f; // Landing duck gives ~2-3 extra units of platform reach
+            float duckBonus = crouchedAtLanding ? 2.5f : 0.0f;
             
-            result.Distance = directDistance + duckBonus - edgeOffset;
+            result.Distance = directDistance + 32.0f + duckBonus - edgeOffset;
             if (result.Distance < 0) result.Distance = 0;
 
             result.CrouchedAtLanding = crouchedAtLanding;
             result.CrouchAirFraction = (float)samples.Count(s => s.KeyCrouch) / totalTicks;
-            result.ApexHeight = samples.Max(s => s.Position.Z);
+            result.ApexHeight = MathF.Max(0f, samples.Max(s => s.Position.Z) - startPos.Z);
             result.W_Released = !samples.Take(Math.Min(10, totalTicks)).Any(s => s.KeyW);
 
             // Trajectory & Airpath
@@ -124,10 +124,13 @@ namespace LJTrainer.Core
             for (int i = 0; i < totalTicks; i++)
             {
                 var s = samples[i];
-                bool isRight = s.KeyD || (s.MouseDeltaYaw < 0 && !s.KeyA);
-                bool isLeft = s.KeyA || (s.MouseDeltaYaw > 0 && !s.KeyD);
-
-                bool? strafeDir = isRight ? true : (isLeft ? false : currentIsRight);
+                // InputManager convention: MouseDeltaYaw > 0 = turning RIGHT, < 0 = turning LEFT
+                bool? strafeDir;
+                if (s.KeyD && !s.KeyA) strafeDir = true;
+                else if (s.KeyA && !s.KeyD) strafeDir = false;
+                else if (s.MouseDeltaYaw > 0.02f) strafeDir = true;
+                else if (s.MouseDeltaYaw < -0.02f) strafeDir = false;
+                else strafeDir = currentIsRight;
 
                 if (currentGroup.Count > 0 && strafeDir != currentIsRight && strafeDir != null)
                 {
@@ -144,18 +147,31 @@ namespace LJTrainer.Core
                 strafeGroups.Add(currentGroup);
             }
 
-            // Filter out tiny micro-strafes (< 2 ticks) if too many
+            // Merge tiny 1-tick micro-strafes into neighbors if too many
             if (strafeGroups.Count > 12)
             {
-                strafeGroups = strafeGroups.Where(g => g.Count >= 2).ToList();
+                var merged = new List<List<TickSample>>();
+                foreach (var g in strafeGroups)
+                {
+                    if (g.Count < 2 && merged.Count > 0)
+                    {
+                        merged[^1].AddRange(g);
+                    }
+                    else
+                    {
+                        merged.Add(g);
+                    }
+                }
+                if (merged.Count > 0) strafeGroups = merged;
             }
 
-            result.StrafeCount = Math.Max(1, strafeGroups.Count);
+            result.StrafeCount = strafeGroups.Count;
 
             // Compute per-strafe stats
             float totalGain = 0;
             float totalLoss = 0;
             float maxSpeed = takeoffPreSpeed;
+            float safeTickrate = Math.Max(1, AppConfig.Instance.Tickrate);
 
             for (int i = 0; i < strafeGroups.Count; i++)
             {
@@ -165,7 +181,7 @@ namespace LJTrainer.Core
                 {
                     Number = i + 1,
                     TickCount = count,
-                    DurationMs = (count / (float)AppConfig.Instance.Tickrate) * 1000.0f,
+                    DurationMs = (count / safeTickrate) * 1000.0f,
                     AirtimePct = ((float)count / totalTicks) * 100.0f
                 };
 
@@ -223,12 +239,13 @@ namespace LJTrainer.Core
             }
 
             result.MaxSpeed = maxSpeed;
-            result.AvgSync = result.Strafes.Count > 0 ? result.Strafes.Average(s => s.Sync) : 0;
-            result.AvgGainEff = result.Strafes.Count > 0 ? result.Strafes.Average(s => s.GainEff) : 0;
-            result.AvgLoss = totalLoss;
-            result.AvgBadAngles = result.Strafes.Count > 0 ? result.Strafes.Average(s => s.BadAnglesPct) : 0;
-            result.AvgOverlap = result.Strafes.Count > 0 ? result.Strafes.Average(s => s.OverlapPct) : 0;
-            result.AvgDeadAir = result.Strafes.Count > 0 ? result.Strafes.Average(s => s.DeadAirPct) : 0;
+            // Tick-weighted jump-wide averages across all samples (matches CS2 KZ server reporting)
+            result.AvgSync = (float)samples.Count(s => s.IsSync) / totalTicks * 100.0f;
+            result.AvgGainEff = samples.Average(s => s.GainEfficiency);
+            result.AvgLoss = result.Strafes.Count > 0 ? (totalLoss / result.Strafes.Count) : 0f;
+            result.AvgBadAngles = (float)samples.Count(s => s.IsBadAngle) / totalTicks * 100.0f;
+            result.AvgOverlap = (float)samples.Count(s => s.IsOverlap) / totalTicks * 100.0f;
+            result.AvgDeadAir = (float)samples.Count(s => s.IsDeadAir) / totalTicks * 100.0f;
             result.AvgWidth = result.Strafes.Count > 0 ? result.Strafes.Average(s => s.WidthDegrees) : 0;
 
             // Determine Tier

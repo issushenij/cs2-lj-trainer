@@ -41,6 +41,11 @@ namespace LJTrainer.Core
             try
             {
                 Raylib.InitAudioDevice();
+                if (!Raylib.IsAudioDeviceReady())
+                {
+                    _initialized = false;
+                    return;
+                }
 
                 // 16 Metronome Sound Presets
                 // 0: Mechanical Click (Cherry MX)
@@ -110,9 +115,17 @@ namespace LJTrainer.Core
 
         public enum BiofeedbackTier { Clean, MinorDesync, HardError }
 
-        public static void PlayMetronomeTick(int presetIndex = 0, bool isRightSide = false)
+        public static void PlayMetronomeTick(int presetIndex = 0, bool isRightSide = false, bool isOneKey = false, bool isTapPress = false)
         {
             if (!_initialized || !AppConfig.Instance.SoundEnabled || _metronomeSounds.Count == 0) return;
+
+            if (isOneKey && AppConfig.Instance.OneKeyDualToneAudio)
+            {
+                // High pitch for Tap Press, Low pitch for Tap Release
+                Sound s = isTapPress ? _sndDualToneHigh : _sndDualToneLow;
+                Play(s);
+                return;
+            }
 
             int idx = Math.Clamp(presetIndex, 0, _metronomeSounds.Count - 1);
             
@@ -153,13 +166,15 @@ namespace LJTrainer.Core
 
             byte[] wavBytes = CreateWavFile(sampleRate, 1, 16, sampleCount, (i, t) =>
             {
+                float sec = i / (float)sampleRate;
                 double sample = 0;
 
-                // 1. Sub-bass punch at t=0 (78Hz -> 38Hz)
-                if (t < 0.35f)
+                // 1. Sub-bass punch at sec=0..0.35s (78Hz -> 38Hz with proper phase integration)
+                if (sec < 0.35f)
                 {
-                    float bassEnv = MathF.Pow(1.0f - (t / 0.35f), 1.8f);
-                    double bassPhase = (2.0 * Math.PI * (78.0 - 40.0 * (t / 0.35f))) * (i / (double)sampleRate);
+                    float u = sec / 0.35f;
+                    float bassEnv = MathF.Pow(1.0f - u, 1.8f);
+                    double bassPhase = 2.0 * Math.PI * (78.0 * sec - 0.5 * (40.0 / 0.35) * sec * sec);
                     sample += Math.Sin(bassPhase) * bassEnv * 0.48;
                 }
 
@@ -169,34 +184,36 @@ namespace LJTrainer.Core
                 for (int n = 0; n < arpFreqs.Length; n++)
                 {
                     float noteStart = n * noteDuration;
-                    if (t >= noteStart && t < noteStart + 0.32f)
+                    if (sec >= noteStart && sec < noteStart + 0.32f)
                     {
-                        float localT = (t - noteStart) / 0.32f;
+                        float elapsed = sec - noteStart;
+                        float localT = elapsed / 0.32f;
                         float noteEnv = MathF.Pow(1.0f - localT, 2.2f);
-                        if (t - noteStart < 0.010f) noteEnv *= (t - noteStart) / 0.010f;
+                        if (elapsed < 0.010f) noteEnv *= elapsed / 0.010f;
 
                         float freq = arpFreqs[n];
-                        double p1 = (2.0 * Math.PI * freq) * (i / (double)sampleRate);
-                        double p2 = (2.0 * Math.PI * (freq * 2.003f)) * (i / (double)sampleRate);
+                        double p1 = 2.0 * Math.PI * freq * sec;
+                        double p2 = 2.0 * Math.PI * (freq * 2.003f) * sec;
                         sample += (Math.Sin(p1) * 0.65 + Math.Sin(p2) * 0.35) * noteEnv * 0.34;
                     }
                 }
 
-                // 3. Sustained Golden Crown Chord (C5 + G5 + C6 + E6) starting at t=0.35s with warm shimmering tail
+                // 3. Sustained Golden Crown Chord (C5 + G5 + C6 + E6) starting at sec=0.34s with clean fade to 0 at duration
                 float chordStart = 0.34f;
-                if (t >= chordStart)
+                if (sec >= chordStart)
                 {
-                    float localT = (t - chordStart) / (duration - chordStart);
+                    float elapsed = sec - chordStart;
+                    float localT = Math.Clamp(elapsed / (duration - chordStart), 0.0f, 1.0f);
                     float chordEnv = MathF.Pow(1.0f - localT, 1.4f);
-                    if (t - chordStart < 0.030f) chordEnv *= (t - chordStart) / 0.030f;
+                    if (elapsed < 0.030f) chordEnv *= elapsed / 0.030f;
 
                     float[] chordFreqs = { 523.25f, 783.99f, 1046.50f, 1318.51f, 2093.00f };
                     float[] chordGains = { 0.26f, 0.22f, 0.28f, 0.20f, 0.09f };
 
                     for (int c = 0; c < chordFreqs.Length; c++)
                     {
-                        double p = (2.0 * Math.PI * chordFreqs[c]) * (i / (double)sampleRate);
-                        double pDetune = (2.0 * Math.PI * (chordFreqs[c] * 1.0025f)) * (i / (double)sampleRate);
+                        double p = 2.0 * Math.PI * chordFreqs[c] * sec;
+                        double pDetune = 2.0 * Math.PI * (chordFreqs[c] * 1.0025f) * sec;
                         sample += (Math.Sin(p) + Math.Sin(pDetune) * 0.5) * chordEnv * chordGains[c];
                     }
                 }
@@ -228,8 +245,9 @@ namespace LJTrainer.Core
             int sampleCount = (int)(sampleRate * duration);
             byte[] wavBytes = CreateWavFile(sampleRate, 1, 16, sampleCount, (i, t) =>
             {
-                float currentFreq = startFreq + (endFreq - startFreq) * t;
-                double phase = (2.0 * Math.PI * currentFreq) * (i / (double)sampleRate);
+                double sec = i / (double)sampleRate;
+                // Properly integrated linear chirp phase: integral of (startFreq + (endFreq - startFreq)*u/duration) du
+                double phase = 2.0 * Math.PI * (startFreq * sec + 0.5 * (endFreq - startFreq) * sec * t);
 
                 float envelope = MathF.Pow(1.0f - t, 2.0f);
                 if (t < 0.05f) envelope = t / 0.05f;
@@ -323,12 +341,18 @@ namespace LJTrainer.Core
         {
             fixed (byte* ptr = wavBytes)
             {
-                sbyte* fileType = (sbyte*)System.Runtime.InteropServices.Marshal.StringToHGlobalAnsi(".wav");
-                Wave wave = Raylib.LoadWaveFromMemory(fileType, ptr, wavBytes.Length);
-                Sound sound = Raylib.LoadSoundFromWave(wave);
-                Raylib.UnloadWave(wave);
-                System.Runtime.InteropServices.Marshal.FreeHGlobal((IntPtr)fileType);
-                return sound;
+                IntPtr fileTypePtr = System.Runtime.InteropServices.Marshal.StringToHGlobalAnsi(".wav");
+                try
+                {
+                    Wave wave = Raylib.LoadWaveFromMemory((sbyte*)fileTypePtr, ptr, wavBytes.Length);
+                    Sound sound = Raylib.LoadSoundFromWave(wave);
+                    Raylib.UnloadWave(wave);
+                    return sound;
+                }
+                finally
+                {
+                    System.Runtime.InteropServices.Marshal.FreeHGlobal(fileTypePtr);
+                }
             }
         }
 
@@ -340,6 +364,21 @@ namespace LJTrainer.Core
                 Raylib.UnloadSound(s);
             }
             _metronomeSounds.Clear();
+
+            // Unload all auxiliary sound buffers (note _sndDualToneHigh was inside _metronomeSounds[12])
+            Raylib.UnloadSound(_sndDualToneLow);
+            Raylib.UnloadSound(_sndTakeoff);
+            Raylib.UnloadSound(_sndLanding);
+            Raylib.UnloadSound(_sndOverlapBuzz);
+            Raylib.UnloadSound(_sndBioClean);
+            Raylib.UnloadSound(_sndBioMinor);
+            Raylib.UnloadSound(_sndBioHardError);
+            if (_pbSoundsReady)
+            {
+                Raylib.UnloadSound(_sndEpicPBFanfare);
+                _pbSoundsReady = false;
+            }
+
             Raylib.CloseAudioDevice();
             _initialized = false;
         }

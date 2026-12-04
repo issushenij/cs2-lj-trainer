@@ -18,8 +18,11 @@ user_profile.json
 
 ## Scratch & Dumps
 scratch/
+screenshots/
+cache/
 *_dump.txt
 
 publish_release/
+LJTrainer.exe
 *.zip
 

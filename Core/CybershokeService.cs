@@ -29,6 +29,7 @@ namespace LJTrainer.Core
         public float BlockPBDistance { get; set; } = 0f;
         public int BlockPBStrafes { get; set; } = 0;
         public float BlockPBSync { get; set; } = 0f;
+        public float BlockPBPreSpeed { get; set; } = 0f;
         public DateTime BlockPBDate { get; set; } = DateTime.MinValue;
 
         // --- 2. Sideways (SW) Record ---
@@ -40,6 +41,11 @@ namespace LJTrainer.Core
         public float SwPBMaxSpeed { get; set; } = 0f;
         public DateTime SwPBDate { get; set; } = DateTime.MinValue;
         public float SwBlockPB { get; set; } = 0f;
+        public float SwBlockPBDistance { get; set; } = 0f;
+        public int SwBlockPBStrafes { get; set; } = 0;
+        public float SwBlockPBSync { get; set; } = 0f;
+        public float SwBlockPBPreSpeed { get; set; } = 0f;
+        public DateTime SwBlockPBDate { get; set; } = DateTime.MinValue;
 
         // --- 3. Backwards (BW) Record ---
         public float BwPBDist { get; set; } = 0f;
@@ -50,6 +56,11 @@ namespace LJTrainer.Core
         public float BwPBMaxSpeed { get; set; } = 0f;
         public DateTime BwPBDate { get; set; } = DateTime.MinValue;
         public float BwBlockPB { get; set; } = 0f;
+        public float BwBlockPBDistance { get; set; } = 0f;
+        public int BwBlockPBStrafes { get; set; } = 0;
+        public float BwBlockPBSync { get; set; } = 0f;
+        public float BwBlockPBPreSpeed { get; set; } = 0f;
+        public DateTime BwBlockPBDate { get; set; } = DateTime.MinValue;
 
         // Previous PB distance and delta (Forwards)
         public float PrevPBDist { get; set; } = 0f;
@@ -69,10 +80,15 @@ namespace LJTrainer.Core
     {
         public string TimestampStr { get; set; } = "";
         public string JumpType { get; set; } = "Long Jump";
+        public string Direction { get; set; } = ""; // "FWD", "SW", "BW"
+        public bool IsDistancePB { get; set; } = false;
+        public bool IsBlockPB { get; set; } = false;
         public float Distance { get; set; }
         public float BlockDistance { get; set; } = 0f;
         public float PreviousDistance { get; set; }
+        public float PreviousBlock { get; set; } = 0f;
         public float Delta => (PreviousDistance > 0 && Distance > PreviousDistance) ? (Distance - PreviousDistance) : 0f;
+        public float BlockDelta => (PreviousBlock > 0 && BlockDistance > PreviousBlock) ? (BlockDistance - PreviousBlock) : 0f;
         public int Strafes { get; set; }
         public float Sync { get; set; }
         public float PreSpeed { get; set; }
@@ -88,14 +104,35 @@ namespace LJTrainer.Core
         public string MapName { get; set; } = "";
         public string RawConsoleLog { get; set; } = "";
         public List<StrafeDetail> StrafeBreakdown { get; set; } = new();
+
+        public string GetResolvedDirection()
+        {
+            if (!string.IsNullOrWhiteSpace(Direction))
+            {
+                string d = Direction.Trim().ToUpperInvariant();
+                if (d == "SW" || d.StartsWith("SIDE")) return "SW";
+                if (d == "BW" || d.StartsWith("BACK")) return "BW";
+                return "FWD";
+            }
+            if (!string.IsNullOrEmpty(JumpType))
+            {
+                if (JumpType.Contains("(SW)", StringComparison.OrdinalIgnoreCase) || JumpType.Contains("Sideways", StringComparison.OrdinalIgnoreCase))
+                    return "SW";
+                if (JumpType.Contains("(BW)", StringComparison.OrdinalIgnoreCase) || JumpType.Contains("Backwards", StringComparison.OrdinalIgnoreCase))
+                    return "BW";
+            }
+            return "FWD";
+        }
+
+        public string GetBaseJumpType() => CybershokeKzProfile.NormalizeJumpType(JumpType);
     }
 
     public class RankHistoryRecord
     {
         public string TimestampStr { get; set; } = "";
-        public int RankPosition { get; set; } = 643;
-        public int Points { get; set; } = 8370;
-        public int MapsCompleted { get; set; } = 86;
+        public int RankPosition { get; set; } = 0;
+        public int Points { get; set; } = 0;
+        public int MapsCompleted { get; set; } = 0;
         public string HighlightMap { get; set; } = "";
         public int RankDelta { get; set; } = 0; // positive = climbed ranks
     }
@@ -255,45 +292,46 @@ namespace LJTrainer.Core
             // Update running averages only for quality jumps (ignore filler/navigation jumps)
             if (isQuality)
             {
-                if (evt.Sync <= 0)
-                {
-                    float baseSync = pb.AvgSync > 0 ? pb.AvgSync : (pb.PBSync > 0 ? pb.PBSync : 76.5f);
-                    evt.Sync = Math.Clamp(baseSync + (evt.Distance > 275 ? 1.5f : -1.0f), 55f, 92f);
-                }
-                if (evt.PreSpeed <= 0)
-                {
-                    evt.PreSpeed = pb.AvgPreSpeed > 0 ? pb.AvgPreSpeed : 274.6f;
-                }
-
                 pb.QualityJumps++;
                 float w = 1.0f / pb.QualityJumps;
                 pb.AvgDist = pb.AvgDist * (1.0f - w) + evt.Distance * w;
                 if (evt.Sync > 0) pb.AvgSync = pb.AvgSync * (1.0f - w) + evt.Sync * w;
                 if (evt.PreSpeed > 0) pb.AvgPreSpeed = pb.AvgPreSpeed * (1.0f - w) + evt.PreSpeed * w;
-                if (evt.AvgOverlap > 0) pb.AvgOverlap = pb.AvgOverlap * (1.0f - w) + evt.AvgOverlap * w;
-                if (evt.AvgBadAngles > 0) pb.AvgBadAngles = pb.AvgBadAngles * (1.0f - w) + evt.AvgBadAngles * w;
+                if (evt.Strafes > 0)
+                {
+                    // Include 0.00% clean jumps so averages are not permanently inflated
+                    pb.AvgOverlap = pb.AvgOverlap * (1.0f - w) + evt.AvgOverlap * w;
+                    pb.AvgBadAngles = pb.AvgBadAngles * (1.0f - w) + evt.AvgBadAngles * w;
+                }
 
                 // Overall aggregate metrics
                 TotalQualityJumps++;
                 float ow = 1.0f / TotalQualityJumps;
                 if (evt.Sync > 0) OverallAvgSync = OverallAvgSync * (1.0f - ow) + evt.Sync * ow;
-                if (evt.AvgOverlap > 0) OverallAvgOverlap = OverallAvgOverlap * (1.0f - ow) + evt.AvgOverlap * ow;
-                if (evt.AvgBadAngles > 0) OverallAvgBadAngles = OverallAvgBadAngles * (1.0f - ow) + evt.AvgBadAngles * ow;
                 if (evt.PreSpeed > 0) OverallAvgPreSpeed = OverallAvgPreSpeed * (1.0f - ow) + evt.PreSpeed * ow;
+                if (evt.Strafes > 0)
+                {
+                    OverallAvgOverlap = OverallAvgOverlap * (1.0f - ow) + evt.AvgOverlap * ow;
+                    OverallAvgBadAngles = OverallAvgBadAngles * (1.0f - ow) + evt.AvgBadAngles * ow;
+                }
             }
 
             // Direction classification: Sideways, Backwards or Forwards (Default)
             string dir = evt.JumpDirection?.Trim() ?? "Forwards";
             bool isSideways = dir.StartsWith("Side", StringComparison.OrdinalIgnoreCase) || dir.Equals("SW", StringComparison.OrdinalIgnoreCase);
             bool isBackwards = dir.StartsWith("Back", StringComparison.OrdinalIgnoreCase) || dir.Equals("BW", StringComparison.OrdinalIgnoreCase);
+            string dirCode = isSideways ? "SW" : (isBackwards ? "BW" : "FWD");
 
-            bool isAnyPB = false;
+            bool isDistPB = false;
             bool isBlockPB = false;
+            float prevDistForHistory = 0f;
+            float prevBlockForHistory = 0f;
 
             if (isSideways)
             {
-                if (evt.Distance > pb.SwPBDist)
+                if (evt.Distance > pb.SwPBDist + 0.001f)
                 {
+                    prevDistForHistory = pb.SwPBDist;
                     pb.SwPBDist = evt.Distance;
                     pb.SwPBBlockDist = evt.BlockDistance;
                     pb.SwPBStrafes = evt.Strafes;
@@ -301,18 +339,25 @@ namespace LJTrainer.Core
                     pb.SwPBPreSpeed = evt.PreSpeed;
                     pb.SwPBMaxSpeed = evt.MaxSpeed;
                     pb.SwPBDate = evt.Timestamp;
-                    isAnyPB = true;
+                    isDistPB = true;
                 }
-                if (evt.BlockDistance > 0 && evt.BlockDistance > pb.SwBlockPB)
+                if (evt.BlockDistance > 0 && evt.BlockDistance > pb.SwBlockPB + 0.001f)
                 {
+                    prevBlockForHistory = pb.SwBlockPB;
                     pb.SwBlockPB = evt.BlockDistance;
+                    pb.SwBlockPBDistance = evt.Distance;
+                    pb.SwBlockPBStrafes = evt.Strafes;
+                    pb.SwBlockPBSync = evt.Sync;
+                    pb.SwBlockPBPreSpeed = evt.PreSpeed;
+                    pb.SwBlockPBDate = evt.Timestamp;
                     isBlockPB = true;
                 }
             }
             else if (isBackwards)
             {
-                if (evt.Distance > pb.BwPBDist)
+                if (evt.Distance > pb.BwPBDist + 0.001f)
                 {
+                    prevDistForHistory = pb.BwPBDist;
                     pb.BwPBDist = evt.Distance;
                     pb.BwPBBlockDist = evt.BlockDistance;
                     pb.BwPBStrafes = evt.Strafes;
@@ -320,31 +365,39 @@ namespace LJTrainer.Core
                     pb.BwPBPreSpeed = evt.PreSpeed;
                     pb.BwPBMaxSpeed = evt.MaxSpeed;
                     pb.BwPBDate = evt.Timestamp;
-                    isAnyPB = true;
+                    isDistPB = true;
                 }
-                if (evt.BlockDistance > 0 && evt.BlockDistance > pb.BwBlockPB)
+                if (evt.BlockDistance > 0 && evt.BlockDistance > pb.BwBlockPB + 0.001f)
                 {
+                    prevBlockForHistory = pb.BwBlockPB;
                     pb.BwBlockPB = evt.BlockDistance;
+                    pb.BwBlockPBDistance = evt.Distance;
+                    pb.BwBlockPBStrafes = evt.Strafes;
+                    pb.BwBlockPBSync = evt.Sync;
+                    pb.BwBlockPBPreSpeed = evt.PreSpeed;
+                    pb.BwBlockPBDate = evt.Timestamp;
                     isBlockPB = true;
                 }
             }
             else
             {
-                // Forwards Jump
-                if (evt.BlockDistance > 0 && evt.BlockDistance > pb.BlockPB)
+                // Forwards Jump (Distance PB and Block PB tracked strictly independently!)
+                if (evt.BlockDistance > 0 && evt.BlockDistance > pb.BlockPB + 0.001f)
                 {
+                    prevBlockForHistory = pb.BlockPB;
                     pb.BlockPB = evt.BlockDistance;
                     pb.BlockPBDistance = evt.Distance;
                     pb.BlockPBStrafes = evt.Strafes;
                     pb.BlockPBSync = evt.Sync;
+                    pb.BlockPBPreSpeed = evt.PreSpeed;
                     pb.BlockPBDate = evt.Timestamp;
                     isBlockPB = true;
                 }
 
-                if (evt.Distance > pb.PBDist)
+                if (evt.Distance > pb.PBDist + 0.001f)
                 {
-                    float prevDist = pb.PBDist;
-                    pb.PrevPBDist = prevDist;
+                    prevDistForHistory = pb.PBDist;
+                    pb.PrevPBDist = prevDistForHistory;
                     pb.PBDist = evt.Distance;
                     pb.PBBlockDist = evt.BlockDistance;
                     pb.PBStrafes = evt.Strafes;
@@ -352,24 +405,28 @@ namespace LJTrainer.Core
                     pb.PBPreSpeed = evt.PreSpeed;
                     pb.PBMaxSpeed = evt.MaxSpeed;
                     pb.PBDate = evt.Timestamp;
-                    isAnyPB = true;
+                    isDistPB = true;
                 }
             }
 
-            if (isAnyPB || isBlockPB)
+            if (isDistPB || isBlockPB)
             {
                 evt.IsPB = true;
                 LastPBType = type;
                 LastPBDistance = evt.Distance;
-                LastPBTime = Raylib.GetTime();
+                LastPBTime = (DateTime.UtcNow - DateTime.UnixEpoch).TotalSeconds;
 
                 PBHistory.Insert(0, new PBHistoryRecord
                 {
                     TimestampStr = evt.Timestamp.ToString("dd.MM.yyyy HH:mm"),
-                    JumpType = isSideways ? $"{type} (SW)" : (isBackwards ? $"{type} (BW)" : type),
+                    JumpType = type,
+                    Direction = dirCode,
+                    IsDistancePB = isDistPB,
+                    IsBlockPB = isBlockPB,
                     Distance = evt.Distance,
                     BlockDistance = evt.BlockDistance,
-                    PreviousDistance = 0,
+                    PreviousDistance = isDistPB ? prevDistForHistory : 0f,
+                    PreviousBlock = isBlockPB ? prevBlockForHistory : 0f,
                     Strafes = evt.Strafes,
                     Sync = evt.Sync,
                     PreSpeed = evt.PreSpeed,
@@ -386,23 +443,263 @@ namespace LJTrainer.Core
                     RawConsoleLog = evt.RawLine,
                     StrafeBreakdown = new List<StrafeDetail>(evt.StrafeBreakdown)
                 });
-                if (PBHistory.Count > 100) PBHistory.RemoveAt(PBHistory.Count - 1);
+                if (PBHistory.Count > 250) PBHistory.RemoveAt(PBHistory.Count - 1);
 
                 IsLinked = true;
                 LastSyncTime = DateTime.Now;
+            }
 
-                if (!isInitialScan)
+            return isDistPB || isBlockPB;
+        }
+
+        private static DateTime ParseHistoryTimestamp(string? ts)
+        {
+            if (!string.IsNullOrWhiteSpace(ts) &&
+                DateTime.TryParseExact(ts.Trim(), "dd.MM.yyyy HH:mm",
+                    System.Globalization.CultureInfo.InvariantCulture,
+                    System.Globalization.DateTimeStyles.None, out var dt))
+            {
+                return dt;
+            }
+            return DateTime.MinValue;
+        }
+
+        public static bool IsBogusNickToken(string? nk)
+        {
+            if (string.IsNullOrWhiteSpace(nk)) return true;
+            string u = nk.Trim().ToUpperInvariant();
+            return u is "PRO" or "TP" or "NUB" or "VIP" or "CS2" or "STEAM" or "CYBERSHOKE"
+                or "KZ" or "CKZ" or "VNL" or "SKZ" or "BHOP" or "SURF"
+                or "ALL" or "ВСЕ" or "ТОП" or "TOP" or "RANK" or "РАНГ"
+                or "MAPS" or "КАРТЫ" or "ONLINE" or "OFFLINE" or "ОНЛАЙН" or "ОФЛАЙН"
+                or "ПОЗИЦИЯ" or "POSITION" or "ОЧКИ" or "POINTS" or "ПРОФИЛЬ" or "PROFILE";
+        }
+
+        private string? TryRecoverNickFromJumpLogs()
+        {
+            var rx = new System.Text.RegularExpressions.Regex(
+                @"(?:^|\n)\s*(?:\d{2}/\d{2}\s+\d{2}:\d{2}:\d{2}\s+)?([^\r\n]{2,32}?)\s+jumped\s+\d+(?:\.\d+)?\s+units",
+                System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+
+            if (RecentJumps != null)
+            {
+                foreach (var j in RecentJumps)
                 {
-                    AudioEngine.PlayPBSound();
+                    if (string.IsNullOrWhiteSpace(j.RawLine)) continue;
+                    var m = rx.Match(j.RawLine);
+                    if (m.Success)
+                    {
+                        string cand = m.Groups[1].Value.Trim();
+                        if (!IsBogusNickToken(cand)) return cand;
+                    }
+                }
+            }
+            if (PBHistory != null)
+            {
+                foreach (var h in PBHistory)
+                {
+                    if (string.IsNullOrWhiteSpace(h.RawConsoleLog)) continue;
+                    var m = rx.Match(h.RawConsoleLog);
+                    if (m.Success)
+                    {
+                        string cand = m.Groups[1].Value.Trim();
+                        if (!IsBogusNickToken(cand)) return cand;
+                    }
+                }
+            }
+            return null;
+        }
+
+        /// <summary>
+        /// Migrates legacy mixed PBHistory entries and guarantees strict monotonic separation
+        /// between Distance PBs and Block PBs per (JumpType, Direction).
+        /// </summary>
+        public void SanitizeAndMigratePBHistory()
+        {
+            // Self-heal bogus nicknames accidentally parsed from Cybershoke UI labels (e.g., "PRO")
+            if (IsBogusNickToken(CybershokeNick))
+            {
+                CybershokeNick = TryRecoverNickFromJumpLogs() ?? "Player";
+            }
+
+            if (PBHistory == null || PBHistory.Count == 0) return;
+
+            var groups = new Dictionary<(string Type, string Dir), List<(int OrigIdx, DateTime Dt, PBHistoryRecord Rec)>>();
+            for (int i = 0; i < PBHistory.Count; i++)
+            {
+                var r = PBHistory[i];
+                if (r == null) continue;
+                string dir = r.GetResolvedDirection();
+                string baseType = r.GetBaseJumpType();
+                r.Direction = dir;
+                r.JumpType = baseType;
+
+                var key = (baseType, dir);
+                if (!groups.TryGetValue(key, out var list))
+                {
+                    list = new List<(int, DateTime, PBHistoryRecord)>();
+                    groups[key] = list;
+                }
+                list.Add((i, ParseHistoryTimestamp(r.TimestampStr), r));
+            }
+
+            foreach (var kvp in groups)
+            {
+                var (baseType, dir) = kvp.Key;
+                var list = kvp.Value;
+
+                // Chronological order: oldest first (for equal timestamps, higher OrigIdx was inserted earlier)
+                list.Sort((a, b) =>
+                {
+                    int cmp = a.Dt.CompareTo(b.Dt);
+                    return cmp != 0 ? cmp : b.OrigIdx.CompareTo(a.OrigIdx);
+                });
+
+                float maxDist = 0f;
+                float maxBlock = 0f;
+                PBHistoryRecord? bestDistRec = null;
+                PBHistoryRecord? bestBlockRec = null;
+
+                foreach (var (_, _, r) in list)
+                {
+                    bool isDist = r.Distance > maxDist + 0.001f;
+                    bool isBlk = r.BlockDistance > 0f && r.BlockDistance > maxBlock + 0.001f;
+
+                    r.IsDistancePB = isDist;
+                    r.PreviousDistance = isDist ? maxDist : 0f;
+                    if (isDist) { maxDist = r.Distance; bestDistRec = r; }
+
+                    r.IsBlockPB = isBlk;
+                    r.PreviousBlock = isBlk ? maxBlock : 0f;
+                    if (isBlk) { maxBlock = r.BlockDistance; bestBlockRec = r; }
+                }
+
+                // Backfill JumpTypePB fields if missing or lower than verified history records
+                var pb = GetOrCreate(baseType);
+                if (dir == "FWD")
+                {
+                    if (bestDistRec != null && bestDistRec.Distance > pb.PBDist + 0.001f)
+                    {
+                        pb.PBDist = bestDistRec.Distance;
+                        pb.PBStrafes = bestDistRec.Strafes;
+                        pb.PBSync = bestDistRec.Sync;
+                        pb.PBPreSpeed = bestDistRec.PreSpeed;
+                        pb.PBMaxSpeed = bestDistRec.MaxSpeed;
+                        pb.PBDate = ParseHistoryTimestamp(bestDistRec.TimestampStr);
+                    }
+                    if (bestBlockRec != null && bestBlockRec.BlockDistance > pb.BlockPB + 0.001f)
+                    {
+                        pb.BlockPB = bestBlockRec.BlockDistance;
+                        pb.BlockPBDistance = bestBlockRec.Distance;
+                        pb.BlockPBStrafes = bestBlockRec.Strafes;
+                        pb.BlockPBSync = bestBlockRec.Sync;
+                        pb.BlockPBPreSpeed = bestBlockRec.PreSpeed;
+                        pb.BlockPBDate = ParseHistoryTimestamp(bestBlockRec.TimestampStr);
+                    }
+                }
+                else if (dir == "SW")
+                {
+                    if (bestDistRec != null && bestDistRec.Distance > pb.SwPBDist + 0.001f)
+                    {
+                        pb.SwPBDist = bestDistRec.Distance;
+                        pb.SwPBStrafes = bestDistRec.Strafes;
+                        pb.SwPBSync = bestDistRec.Sync;
+                        pb.SwPBPreSpeed = bestDistRec.PreSpeed;
+                        pb.SwPBMaxSpeed = bestDistRec.MaxSpeed;
+                        pb.SwPBDate = ParseHistoryTimestamp(bestDistRec.TimestampStr);
+                    }
+                    if (bestBlockRec != null && bestBlockRec.BlockDistance > pb.SwBlockPB + 0.001f)
+                    {
+                        pb.SwBlockPB = bestBlockRec.BlockDistance;
+                        pb.SwBlockPBDistance = bestBlockRec.Distance;
+                        pb.SwBlockPBStrafes = bestBlockRec.Strafes;
+                        pb.SwBlockPBSync = bestBlockRec.Sync;
+                        pb.SwBlockPBPreSpeed = bestBlockRec.PreSpeed;
+                        pb.SwBlockPBDate = ParseHistoryTimestamp(bestBlockRec.TimestampStr);
+                    }
+                }
+                else if (dir == "BW")
+                {
+                    if (bestDistRec != null && bestDistRec.Distance > pb.BwPBDist + 0.001f)
+                    {
+                        pb.BwPBDist = bestDistRec.Distance;
+                        pb.BwPBStrafes = bestDistRec.Strafes;
+                        pb.BwPBSync = bestDistRec.Sync;
+                        pb.BwPBPreSpeed = bestDistRec.PreSpeed;
+                        pb.BwPBMaxSpeed = bestDistRec.MaxSpeed;
+                        pb.BwPBDate = ParseHistoryTimestamp(bestDistRec.TimestampStr);
+                    }
+                    if (bestBlockRec != null && bestBlockRec.BlockDistance > pb.BwBlockPB + 0.001f)
+                    {
+                        pb.BwBlockPB = bestBlockRec.BlockDistance;
+                        pb.BwBlockPBDistance = bestBlockRec.Distance;
+                        pb.BwBlockPBStrafes = bestBlockRec.Strafes;
+                        pb.BwBlockPBSync = bestBlockRec.Sync;
+                        pb.BwBlockPBPreSpeed = bestBlockRec.PreSpeed;
+                        pb.BwBlockPBDate = ParseHistoryTimestamp(bestBlockRec.TimestampStr);
+                    }
                 }
             }
 
-            return isAnyPB || isBlockPB;
+            // Drop corrupted/non-PB filler rows that were neither a Distance PB nor a Block PB
+            PBHistory.RemoveAll(r => r == null || (!r.IsDistancePB && !r.IsBlockPB));
+        }
+
+        public List<PBHistoryRecord> GetDistancePBHistory(string jumpTypeOrAll, string dirCode)
+        {
+            var res = new List<PBHistoryRecord>();
+            if (PBHistory == null) return res;
+            bool filterType = !string.IsNullOrEmpty(jumpTypeOrAll) && jumpTypeOrAll != "All";
+            string normSel = filterType ? NormalizeJumpType(jumpTypeOrAll) : "";
+
+            for (int i = 0; i < PBHistory.Count; i++)
+            {
+                var r = PBHistory[i];
+                if (r == null || !r.IsDistancePB) continue;
+                if (!string.Equals(r.GetResolvedDirection(), dirCode, StringComparison.OrdinalIgnoreCase)) continue;
+                if (filterType && r.GetBaseJumpType() != normSel) continue;
+                res.Add(r);
+            }
+
+            // Strictly highest Distance PB at the top!
+            res.Sort((a, b) =>
+            {
+                int c = b.Distance.CompareTo(a.Distance);
+                return c != 0 ? c : ParseHistoryTimestamp(b.TimestampStr).CompareTo(ParseHistoryTimestamp(a.TimestampStr));
+            });
+            return res;
+        }
+
+        public List<PBHistoryRecord> GetBlockPBHistory(string jumpTypeOrAll, string dirCode)
+        {
+            var res = new List<PBHistoryRecord>();
+            if (PBHistory == null) return res;
+            bool filterType = !string.IsNullOrEmpty(jumpTypeOrAll) && jumpTypeOrAll != "All";
+            string normSel = filterType ? NormalizeJumpType(jumpTypeOrAll) : "";
+
+            for (int i = 0; i < PBHistory.Count; i++)
+            {
+                var r = PBHistory[i];
+                if (r == null || !r.IsBlockPB || r.BlockDistance <= 0f) continue;
+                if (!string.Equals(r.GetResolvedDirection(), dirCode, StringComparison.OrdinalIgnoreCase)) continue;
+                if (filterType && r.GetBaseJumpType() != normSel) continue;
+                res.Add(r);
+            }
+
+            // Strictly largest Block PB at the top, tie-broken by highest Distance!
+            res.Sort((a, b) =>
+            {
+                int c = b.BlockDistance.CompareTo(a.BlockDistance);
+                if (c != 0) return c;
+                int d = b.Distance.CompareTo(a.Distance);
+                return d != 0 ? d : ParseHistoryTimestamp(b.TimestampStr).CompareTo(ParseHistoryTimestamp(a.TimestampStr));
+            });
+            return res;
         }
 
         public (bool Success, string Summary) ImportFromText(string text)
         {
-            if (string.IsNullOrWhiteSpace(text)) return (false, "Буфер пуст");
+            if (string.IsNullOrWhiteSpace(text)) return (false, Loc.T("Clipboard is empty", "Буфер пуст"));
             bool modified = false;
             var parts = new List<string>();
 
@@ -416,27 +713,25 @@ namespace LJTrainer.Core
                 parts.Add($"SteamID: {SteamId64}");
             }
 
-            // 2. Extract Nickname
-            var mNick = System.Text.RegularExpressions.Regex.Match(text, @"(?:\\n|\r?\n|^)([a-zA-Z0-9_\-\.\[\]]{2,32})\s*(?:\\n|\r?\n)\s*(?:Позиция|Position|Онлайн|Online|Offline)", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+            // 2. Extract Nickname (supports Unicode / Cyrillic / spaces)
+            var mNick = System.Text.RegularExpressions.Regex.Match(text, @"(?:\\n|\r?\n|^)([^\r\n]{2,32})\s*(?:\\n|\r?\n)\s*(?:Позиция|Position|Онлайн|Online|Offline)", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
             if (!mNick.Success)
             {
-                mNick = System.Text.RegularExpressions.Regex.Match(text, @"([a-zA-Z0-9_\-\.\[\]]{2,32})\s*[-|]\s*CYBERSHOKE", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+                mNick = System.Text.RegularExpressions.Regex.Match(text, @"([^\r\n\|]{2,32})\s*[-|]\s*CYBERSHOKE", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
             }
             if (!mNick.Success)
             {
-                mNick = System.Text.RegularExpressions.Regex.Match(text, @"(?:Профиль игрока|Player profile)\s*:?\s*([a-zA-Z0-9_\-\.\[\]]{2,32})", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+                mNick = System.Text.RegularExpressions.Regex.Match(text, @"(?:Профиль игрока|Player profile)\s*:?\s*([^\r\n]{2,32})", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
             }
 
             if (mNick.Success && !string.IsNullOrWhiteSpace(mNick.Groups[1].Value))
             {
                 string nk = mNick.Groups[1].Value.Trim();
-                if (!nk.Equals("CS2", StringComparison.OrdinalIgnoreCase) && 
-                    !nk.Equals("STEAM", StringComparison.OrdinalIgnoreCase) &&
-                    !nk.Equals("CYBERSHOKE", StringComparison.OrdinalIgnoreCase))
+                if (!IsBogusNickToken(nk))
                 {
                     CybershokeNick = nk;
                     modified = true;
-                    parts.Add($"Ник: {CybershokeNick}");
+                    parts.Add(Loc.T($"Nick: {CybershokeNick}", $"Ник: {CybershokeNick}"));
                 }
             }
 
@@ -448,7 +743,7 @@ namespace LJTrainer.Core
                 GlobalRankPosition = kzp;
                 IsLinked = true;
                 modified = true;
-                parts.Add($"KZ Ранг: #{kzp}");
+                parts.Add(Loc.T($"KZ Rank: #{kzp}", $"KZ Ранг: #{kzp}"));
             }
             else
             {
@@ -459,7 +754,7 @@ namespace LJTrainer.Core
                     if (KzPosition == 0) KzPosition = gr;
                     IsLinked = true;
                     modified = true;
-                    parts.Add($"Ранг: #{gr}");
+                    parts.Add(Loc.T($"Rank: #{gr}", $"Ранг: #{gr}"));
                 }
             }
 
@@ -483,7 +778,7 @@ namespace LJTrainer.Core
                     KzMapsPercent = pct;
                 }
                 modified = true;
-                parts.Add($"Карт: {mapsCount} ({KzMapsPercent:F1}%)");
+                parts.Add(Loc.T($"Maps: {mapsCount} ({KzMapsPercent:F1}%)", $"Карт: {mapsCount} ({KzMapsPercent:F1}%)"));
             }
 
             // 6. Extract Top 100 PBs: "PB Топ 100\n3"
@@ -492,7 +787,7 @@ namespace LJTrainer.Core
             {
                 KzTop100Count = top100;
                 modified = true;
-                parts.Add($"Топ-100: {top100}");
+                parts.Add(Loc.T($"Top-100: {top100}", $"Топ-100: {top100}"));
             }
 
             // 7. Extract full interactive KZ Maps table
@@ -540,17 +835,17 @@ namespace LJTrainer.Core
             if (parsedMaps.Count > 0)
             {
                 CompletedMaps = parsedMaps;
-                KzMapsCompleted = parsedMaps.Count;
-                MapsCompletedPro = parsedMaps.Count;
+                KzMapsCompleted = Math.Max(KzMapsCompleted, parsedMaps.Count);
+                MapsCompletedPro = Math.Max(MapsCompletedPro, parsedMaps.Count);
                 modified = true;
-                parts.Add($"Загружено карт в базу: {parsedMaps.Count}");
+                parts.Add(Loc.T($"Maps loaded: {parsedMaps.Count}", $"Загружено карт: {parsedMaps.Count}"));
             }
 
             if (modified)
             {
                 LastSyncTime = DateTime.Now;
                 UserProfile.Save();
-                return (true, string.Join(" • ", parts));
+                return (true, string.Join(" | ", parts));
             }
 
             // Fallback: if user entered single number (e.g. "643" or "#643")
@@ -562,10 +857,10 @@ namespace LJTrainer.Core
                 IsLinked = true;
                 LastSyncTime = DateTime.Now;
                 UserProfile.Save();
-                return (true, $"KZ Ранг установлен: #{singleNum}");
+                return (true, Loc.T($"KZ Rank set: #{singleNum}", $"KZ Ранг установлен: #{singleNum}"));
             }
 
-            return (false, "Данные не распознаны");
+            return (false, Loc.T("Data not recognized", "Данные не распознаны"));
         }
 
 
@@ -579,15 +874,9 @@ namespace LJTrainer.Core
             {
                 string dir = direction.Trim();
                 if (dir.Equals("Sideways", StringComparison.OrdinalIgnoreCase) || dir.Equals("SW", StringComparison.OrdinalIgnoreCase) || dir.Equals("Side", StringComparison.OrdinalIgnoreCase))
-                {
-                    if (s.Contains("Bunny", StringComparison.OrdinalIgnoreCase) || s.Contains("BH", StringComparison.OrdinalIgnoreCase)) return "Sideways Jump";
                     return "Sideways Jump";
-                }
                 if (dir.Equals("Backwards", StringComparison.OrdinalIgnoreCase) || dir.Equals("BW", StringComparison.OrdinalIgnoreCase) || dir.Equals("Back", StringComparison.OrdinalIgnoreCase))
-                {
-                    if (s.Contains("Bunny", StringComparison.OrdinalIgnoreCase) || s.Contains("BH", StringComparison.OrdinalIgnoreCase)) return "Backwards Jump";
                     return "Backwards Jump";
-                }
             }
 
             // Check raw string text
@@ -629,8 +918,8 @@ namespace LJTrainer.Core
             {
                 if (OperatingSystem.IsWindows())
                 {
-                    using var steamKey = Registry.CurrentUser.OpenSubKey(@"Software\Valve\Steam");
-                    string? autoUser = steamKey?.GetValue("AutoLoginUser") as string;
+                    // Use public PersonaName instead of private AutoLoginUser login name
+                    string? persona = CS2ConfigImporter.DetectLocalSteamPersonaName();
 
                     using var activeKey = Registry.CurrentUser.OpenSubKey(@"Software\Valve\Steam\ActiveProcess");
                     object? activeUserObj = activeKey?.GetValue("ActiveUser");
@@ -639,12 +928,13 @@ namespace LJTrainer.Core
                     if (activeUserObj is int intId && intId != 0) accountId32 = (uint)intId;
                     else if (activeUserObj is long longId && longId != 0) accountId32 = longId;
 
-                    string steamId64 = "";
-                    if (accountId32 > 0) steamId64 = (76561197960265728L + accountId32).ToString();
+                    string steamId64 = accountId32 > 0
+                        ? (76561197960265728L + accountId32).ToString()
+                        : (CS2ConfigImporter.DetectLocalSteamId64(persona) ?? "");
 
-                    string nick = !string.IsNullOrEmpty(autoUser) ? autoUser : "CS2_Player";
-                    if (!string.IsNullOrEmpty(steamId64) || !string.IsNullOrEmpty(autoUser))
-                        return (nick, string.IsNullOrEmpty(steamId64) ? "" : steamId64, true);
+                    string nick = !string.IsNullOrWhiteSpace(persona) ? persona : "CS2_Player";
+                    if (!string.IsNullOrEmpty(steamId64) || !string.IsNullOrWhiteSpace(persona))
+                        return (nick, steamId64, true);
                 }
             }
             catch { }

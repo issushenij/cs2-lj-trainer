@@ -43,16 +43,21 @@ namespace LJTrainer.UI
 
             float rangeX = MathF.Max(300.0f, maxX - minX + 40.0f);
             float rangeY = MathF.Max(120.0f, maxY - minY + 40.0f);
+            float midWorldY = (minY + maxY) * 0.5f;
 
-            float scaleX = (viewW - 60) / rangeX;
-            float scaleY = (viewH - 40) / rangeY;
+            int takeoffBlockW = Math.Max(48, Theme.MeasureText("TAKEOFF", 9) + 12);
+            float scaleX = MathF.Max(0.1f, (viewW - takeoffBlockW - 36) / rangeX);
+            float scaleY = MathF.Max(0.1f, (viewH - 40) / rangeY);
             float scale = MathF.Min(scaleX, scaleY);
 
-            float originScreenX = viewX + 30;
-            float originScreenY = viewY + viewH / 2;
+            float originScreenX = viewX + takeoffBlockW + 6;
+            float originScreenY = viewY + viewH / 2f;
 
-            // Draw Target Unit Distance Markers (250, 260, 270, 275, 280, 285, 290)
+            Theme.BeginClip(viewX + 1, viewY + 1, viewW - 2, viewH - 2);
+
+            // Draw Target Unit Distance Markers with collision-free spacing
             float[] markers = { 250, 260, 270, 275, 280, 285, 290 };
+            int lastLabelRightX = int.MinValue;
             foreach (var m in markers)
             {
                 float markerScreenX = originScreenX + m * scale;
@@ -60,36 +65,40 @@ namespace LJTrainer.UI
                 {
                     Color mCol = m >= 275 ? Theme.NeonGold : Theme.TextDim;
                     Raylib.DrawLine((int)markerScreenX, viewY + 10, (int)markerScreenX, viewY + viewH - 10, new Color(mCol.R, mCol.G, mCol.B, (byte)45));
-                    Theme.DrawText($"{m:0}", (int)markerScreenX - 8, viewY + viewH - 20, 10, mCol);
+                    string lbl = $"{m:0}";
+                    int lw = Theme.MeasureText(lbl, 9);
+                    int lx = (int)markerScreenX - lw / 2;
+                    if (lx > lastLabelRightX + 4)
+                    {
+                        Theme.DrawText(lbl, lx, viewY + viewH - Theme.GetScaledFontSize(9) - 6, 9, mCol);
+                        lastLabelRightX = lx + lw;
+                    }
                 }
             }
 
             // Draw Takeoff Platform Block
-            Raylib.DrawRectangle(viewX + 5, (int)(originScreenY - 30), (int)(originScreenX - viewX - 5), 60, Theme.BgPanel);
-            Raylib.DrawRectangleLines(viewX + 5, (int)(originScreenY - 30), (int)(originScreenX - viewX - 5), 60, Theme.Border);
+            Raylib.DrawRectangle(viewX + 5, (int)(originScreenY - 30), takeoffBlockW, 60, Theme.BgPanel);
+            Raylib.DrawRectangleLines(viewX + 5, (int)(originScreenY - 30), takeoffBlockW, 60, Theme.Border);
             Raylib.DrawLine((int)originScreenX, (int)(originScreenY - 30), (int)originScreenX, (int)(originScreenY + 30), Theme.NeonGreen);
-            Theme.DrawText("TAKEOFF", viewX + 8, (int)(originScreenY - 5), 9, Theme.NeonGreen);
+            Theme.DrawText("TAKEOFF", viewX + 10, (int)(originScreenY - Theme.GetScaledFontSize(9) / 2f), 9, Theme.NeonGreen);
 
             // Draw Trajectory as Console Matrix Points & Telemetry Filament
             int totalPts = result.Trajectory2D.Count;
-            int strafeIndex = 0;
-            int ptsPerStrafe = result.StrafeCount > 0 ? (totalPts / result.StrafeCount) : totalPts;
+            int safeStrafes = Math.Max(1, result.StrafeCount);
+            int ptsPerStrafe = Math.Max(1, totalPts / safeStrafes);
 
             for (int i = 1; i < totalPts; i++)
             {
-                strafeIndex = Math.Min(result.StrafeCount - 1, i / Math.Max(1, ptsPerStrafe));
+                int strafeIndex = Math.Clamp(i / ptsPerStrafe, 0, safeStrafes - 1);
                 Color segColor = Theme.StrafeColors[strafeIndex % Theme.StrafeColors.Length];
 
                 var p0 = result.Trajectory2D[i - 1];
                 var p1 = result.Trajectory2D[i];
 
-                Vector2 s0 = new(originScreenX + p0.X * scale, originScreenY + p0.Y * scale);
-                Vector2 s1 = new(originScreenX + p1.X * scale, originScreenY + p1.Y * scale);
+                Vector2 s0 = new(originScreenX + (p0.X - minX) * scale, originScreenY + (p0.Y - midWorldY) * scale);
+                Vector2 s1 = new(originScreenX + (p1.X - minX) * scale, originScreenY + (p1.Y - midWorldY) * scale);
 
-                // Connecting filament
                 Raylib.DrawLine((int)s0.X, (int)s0.Y, (int)s1.X, (int)s1.Y, new Color(segColor.R, segColor.G, segColor.B, (byte)70));
-
-                // Console matrix square dot
                 Raylib.DrawRectangle((int)s1.X - 1, (int)s1.Y - 1, 3, 3, segColor);
                 if (i % 3 == 0)
                 {
@@ -101,13 +110,18 @@ namespace LJTrainer.UI
             if (totalPts > 0)
             {
                 var endPt = result.Trajectory2D[^1];
-                Vector2 endScreen = new(originScreenX + endPt.X * scale, originScreenY + endPt.Y * scale);
+                Vector2 endScreen = new(originScreenX + (endPt.X - minX) * scale, originScreenY + (endPt.Y - midWorldY) * scale);
                 Raylib.DrawRectangle((int)endScreen.X - 2, (int)endScreen.Y - 2, 5, 5, Theme.NeonCyan);
                 Raylib.DrawRectangleLines((int)endScreen.X - 6, (int)endScreen.Y - 6, 13, 13, Theme.NeonGold);
 
                 string landText = $"[{result.Distance:F2}u]";
-                Theme.DrawDisplayText(landText, (int)endScreen.X + 10, (int)endScreen.Y - 8, 14, Theme.NeonGold);
+                int landW = Theme.MeasureDisplayText(landText, 13);
+                int landX = (int)endScreen.X + 10;
+                if (landX + landW > viewX + viewW - 6) landX = (int)endScreen.X - landW - 10;
+                Theme.DrawDisplayText(landText, landX, (int)endScreen.Y - Theme.GetScaledFontSize(13) / 2, 13, Theme.NeonGold);
             }
+
+            Theme.EndClip();
         }
     }
 }

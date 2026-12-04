@@ -7,207 +7,271 @@ namespace LJTrainer.UI
 {
     public class GuideModal
     {
-        public bool IsOpen { get; set; } = true;
-        private int _activeTab = 0; // 0 = Как тренироваться, 1 = Словарь понятий LJ
-        private float _openAnimProgress = 0.0f;
+        public bool IsOpen { get; set; } = false;
+        private int _activeTab = 0; // 0 = How to Train, 1 = KZ Glossary, 2 = One-Key Technique
+        private float _scrollY = 0f;
 
         public void Draw(int screenWidth, int screenHeight)
         {
             if (!IsOpen)
             {
-                _openAnimProgress = 0.0f;
+                _scrollY = 0f;
                 return;
             }
 
-            // Smooth spring pop-in entrance
-            _openAnimProgress += Raylib.GetFrameTime() * 6.0f;
-            if (_openAnimProgress > 1.0f) _openAnimProgress = 1.0f;
-
             var cfg = AppConfig.Instance;
-            float scale = cfg.UiScale;
-
-            int modalW = Math.Min(1180, screenWidth - 24);
-            int modalH = Math.Min(740, screenHeight - 30);
-
-            // Pop-in slide offset
-            int animOffsetY = (int)((1.0f - _openAnimProgress) * 20.0f);
-            int modalX = (screenWidth - modalW) / 2;
-            int modalY = (screenHeight - modalH) / 2 + animOffsetY;
-
-            // Semi-transparent backdrop overlay with smooth fade
-            byte dimAlpha = (byte)(225 * _openAnimProgress);
-            Raylib.DrawRectangle(0, 0, screenWidth, screenHeight, new Color((byte)0, (byte)0, (byte)0, dimAlpha));
-
+            float scale = Math.Clamp(cfg.UiScale, 0.85f, 1.25f);
             Vector2 mouse = Raylib.GetMousePosition();
-            if (Raylib.IsMouseButtonPressed(MouseButton.Left))
+
+            Theme.GetChromeMetrics(out _, out _, out int topChromeH, out int bottomBarH);
+            int pad = 12;
+            int areaX = pad;
+            int areaY = topChromeH + 10;
+            int areaW = Math.Max(400, screenWidth - pad * 2);
+            int areaH = Math.Max(320, screenHeight - topChromeH - bottomBarH - 20);
+
+            int subTabH = (int)(26 * scale);
+            int sheetY = areaY + subTabH - 1;
+            int sheetH = Math.Max(200, areaH - subTabH + 1);
+
+            // VGUI2 sheet (single clean top line in OLED Mono — no double outer frame)
+            if (Theme.IsFlatOled)
             {
-                if (mouse.X < modalX || mouse.X > modalX + modalW || mouse.Y < modalY || mouse.Y > modalY + modalH)
+                Raylib.DrawLine(areaX, sheetY, areaX + areaW, sheetY, Theme.Border);
+            }
+            else
+            {
+                Theme.DrawVguiOutset(areaX, sheetY, areaW, sheetH, Theme.BgDark);
+                SvgIconManager.DrawKreedzWatermark(areaX + 1, sheetY + 1, areaW - 2, sheetH - 2);
+            }
+
+            string[] tabs =
+            {
+                Loc.T("1. How to Train", "1. Как тренироваться"),
+                Loc.T("2. KZ Glossary", "2. Словарь терминов"),
+                Loc.T("3. One-Key Technique", "3. Техника One-Key")
+            };
+
+            int tx = areaX + 6;
+            for (int i = 0; i < tabs.Length; i++)
+            {
+                int tw = Math.Max((int)(140 * scale), Theme.MeasureText(tabs[i], 10) + 24);
+                if (Theme.DrawVguiTab(tx, areaY, tw, subTabH, tabs[i], _activeTab == i, 10))
                 {
-                    IsOpen = false;
-                    return;
+                    _activeTab = i;
+                    _scrollY = 0f;
                 }
+                tx += tw + 2;
             }
 
-            // TUI glass modal container
-            Theme.DrawTuiFrame(modalX, modalY, modalW, modalH, "CS2 LJ LAB - GUIDE", Theme.Border, 12);
+            // Bottom action strip inside Guide sheet
+            int footH = 38;
+            int footY = sheetY + sheetH - footH;
+            Raylib.DrawLine(areaX + 8, footY, areaX + areaW - 8, footY, Theme.IsFlatOled ? Theme.Border : Theme.BevelDark);
+            if (!Theme.IsFlatOled)
+                Raylib.DrawLine(areaX + 8, footY + 1, areaX + areaW - 8, footY + 1, Theme.BevelLight);
 
-            // Header bar
-            int headerH = (int)(42 * scale);
-            Raylib.DrawRectangle(modalX, modalY, modalW, headerH, Theme.BgPanelHeader);
-            Raylib.DrawLine(modalX, modalY + headerH, modalX + modalW, modalY + headerH, Theme.Border);
-
-            Theme.DrawText("CS2 LONG JUMP LAB -- GUIDE & REFERENCE", modalX + 16, modalY + (headerH - Theme.GetScaledFontSize(14)) / 2, 14, Theme.NeonCyan);
-
-            int closeBtnW = (int)(110 * scale);
-            int closeBtnH = (int)(28 * scale);
-            if (Theme.DrawButton(modalX + modalW - closeBtnW - 12, modalY + (headerH - closeBtnH) / 2, closeBtnW, closeBtnH, "[CLOSE] ESC", false, 11))
-            {
-                IsOpen = false;
-            }
-
-            // Navigation Tabs
-            int tabY = modalY + headerH + 8;
-            int tabW = (int)(260 * scale);
-            int tabH = (int)(34 * scale);
-
-            if (Theme.DrawButton(modalX + 18, tabY, tabW, tabH, "[1. Как тренироваться]", _activeTab == 0, 13))
-            {
-                _activeTab = 0;
-            }
-            if (Theme.DrawButton(modalX + 24 + tabW, tabY, tabW, tabH, "[2. Словарь понятий LJ]", _activeTab == 1, 13))
-            {
-                _activeTab = 1;
-            }
-
-            // Bottom Action Bar
-            int bottomH = (int)(52 * scale);
-            int bottomY = modalY + modalH - bottomH - 8;
-            Raylib.DrawLine(modalX, bottomY - 4, modalX + modalW, bottomY - 4, Theme.Border);
-
-            // Don't show again toggle checkbox button
-            int checkW = (int)(250 * scale);
-            int checkH = (int)(32 * scale);
-            string checkLabel = cfg.ShowWelcomeGuideOnStartup ? "[ ] Больше не показывать" : "[x] Больше не показывать";
-            Color checkCol = cfg.ShowWelcomeGuideOnStartup ? Theme.TextDim : Theme.NeonCyan;
-            if (Theme.DrawButton(modalX + 18, bottomY + (bottomH - checkH) / 2, checkW, checkH, checkLabel, !cfg.ShowWelcomeGuideOnStartup, 11))
+            string goLbl = Loc.T("Back to Trainer [Esc]", "Вернуться в тренажер [Esc]");
+            int goW = Math.Max(160, Theme.MeasureText(goLbl, 10) + 24);
+            int chkW = Math.Max(260, areaW - goW - 44);
+            if (Theme.DrawVguiCheckbox(areaX + 14, footY + 8, chkW, 22,
+                Loc.T("Do not show guide on startup", "Не показывать справку при запуске"),
+                !cfg.ShowWelcomeGuideOnStartup, true, 10))
             {
                 cfg.ShowWelcomeGuideOnStartup = !cfg.ShowWelcomeGuideOnStartup;
                 AppConfig.Save();
             }
 
-            int startBtnW = (int)(300 * scale);
-            int startBtnH = (int)(38 * scale);
-            int startBtnX = modalX + modalW - startBtnW - 18;
-
-            if (Theme.DrawButton(startBtnX, bottomY + (bottomH - startBtnH) / 2, startBtnW, startBtnH, "[SPACE] START TRAINING", true, 12))
+            if (Theme.DrawButton(areaX + areaW - goW - 12, footY + 6, goW, 26, goLbl, false, 10))
             {
                 IsOpen = false;
+                return;
             }
 
-            // Available Content Area (guaranteed no overlap)
-            int contentY = tabY + tabH + 10;
-            int availableH = bottomY - contentY - 8;
-            int cx = modalX + 18;
-            int cw = modalW - 36;
+            // Scrollable interior
+            int vpX = areaX + 10;
+            int vpY = sheetY + 10;
+            int vpW = areaW - 20;
+            int vpH = Math.Max(80, footY - vpY - 8);
 
-            if (_activeTab == 0)
+            if (mouse.X >= vpX && mouse.X <= vpX + vpW && mouse.Y >= vpY && mouse.Y <= vpY + vpH)
             {
-                DrawHowToTrainTab(cx, contentY, cw, availableH, scale);
+                float wheel = Raylib.GetMouseWheelMove();
+                if (wheel != 0) _scrollY -= wheel * (48 * scale);
             }
-            else
+
+            Theme.BeginClip(vpX, vpY, vpW, vpH);
+            int contentX = vpX + 2;
+            int contentW = vpW - 14;
+            int totalH = _activeTab switch
             {
-                DrawGlossaryTab(cx, contentY, cw, availableH, scale);
+                0 => DrawHowToTrainTab(contentX, vpY + 4 - (int)_scrollY, contentW, vpH, scale),
+                1 => DrawGlossaryTab(contentX, vpY + 4 - (int)_scrollY, contentW, vpH, scale),
+                _ => DrawOneKeyGuideTab(contentX, vpY + 4 - (int)_scrollY, contentW, vpH, scale)
+            };
+            Theme.EndClip();
+
+            float maxScroll = Math.Max(0, totalH - vpH + 12);
+            _scrollY = Math.Clamp(_scrollY, 0, maxScroll);
+        }
+
+        private int DrawHowToTrainTab(int cx, int cy, int cw, int availH, float scale)
+        {
+            int startY = cy;
+            int gap = 10;
+
+            (string Title, string Desc)[] steps =
+            {
+                (
+                    Loc.T("Step 1: Start & Raw Mouse Capture (Space)", "Шаг 1: Запуск и захват мыши (Пробел)"),
+                    Loc.T("Press Space on the Trainer or Width tab to lock the cursor into direct Raw Input mode without Windows pointer acceleration. Match your exact CS2 sensitivity in Settings -> Mouse & CS2.",
+                          "Нажмите Пробел во вкладке Тренажер или Ширина, чтобы перевести мышь в прямой режим Raw Input без системного ускорения. Импортируйте свою сенсу CS2 в Настройки -> Мышь и CS2.")
+                ),
+                (
+                    Loc.T("Step 2: Smooth Mouse Speed & Gain Efficiency (80-95%)", "Шаг 2: Плавность мыши и Gain Efficiency (80-95%)"),
+                    Loc.T("Use the Width & Gain Eff tab in Mouse-Only mode with Ghost Pacer enabled. Move at steady velocity matching the Ghost marker without sharp wrist jerks at the start of each strafe.",
+                          "Включите вкладку Ширина в режиме Только мышь с гост-ориентиром. Ведите мышь с ровной скоростью вровень с гостом — без резкого рывка кистью в начале стрейфа и без провалов скорости.")
+                ),
+                (
+                    Loc.T("Step 3: Clean A / D Synchronization", "Шаг 3: Чистая синхронизация A / D"),
+                    Loc.T("Hold [A] while turning left and [D] while turning right. Release the previous key the exact instant you press the next one to eliminate Overlap (A+D held together) and Dead Air.",
+                          "При движении мыши влево держите [A], при движении вправо — [D]. Отпускайте предыдущую клавишу ровно в момент нажатия следующей, чтобы убрать Overlap и Dead Air.")
+                ),
+                (
+                    Loc.T("Step 4: Live CS2 Overlay & Crosshair Target Square", "Шаг 4: Мини-оверлей в CS2 и квадрат на прицеле"),
+                    Loc.T("Add -condebug to your CS2 launch options so kzprotool captures every jump live. Toggle the transparent Mini Overlay with F3 and use the Crosshair Target Square to lock consistent strafe width in-game.",
+                          "Добавьте -condebug в параметры запуска CS2, чтобы kzprotool ловил каждый прыжок в реальном времени. Включайте прозрачный мини-оверлей клавишей F3 и тренируйте ширину по квадрату на прицеле.")
+                )
+            };
+
+            for (int i = 0; i < steps.Length; i++)
+            {
+                int cardH = MeasureStepCardHeight(cw, steps[i].Desc);
+                DrawStepCard(cx, cy, cw, cardH, steps[i].Title, steps[i].Desc);
+                cy += cardH + gap;
             }
+
+            return cy - startY;
         }
 
-        private void DrawHowToTrainTab(int cx, int cy, int cw, int availableH, float scale)
+        private int DrawGlossaryTab(int cx, int cy, int cw, int availH, float scale)
         {
-            int cardCount = 4;
-            int gap = 8;
-            int cardH = (availableH - (cardCount - 1) * gap) / cardCount;
+            int startY = cy;
+            int gap = 10;
+            int colW = (cw - 12) / 2;
+            int col2W = cw - colW - 12;
+            int c2x = cx + colW + 12;
 
-            DrawStepCard(cx, cy, cw, cardH,
-                "ШАГ 1: ЗАПУСК И ЗАХВАТ МЫШИ (ПРОБЕЛ)",
-                "Нажмите клавишу ПРОБЕЛ (Space), чтобы начать тренировку. Мышь блокируется в прямой режим CS2 Raw Input без системного ускорения Windows.",
-                Theme.NeonCyan);
+            (string Title, string Desc)[] left =
+            {
+                (
+                    Loc.T("Sync (Synchronization)", "Sync (Синхронизация)"),
+                    Loc.T("Share of air ticks where mouse turning matches the active A/D strafe key. Target: > 85%.",
+                          "Доля тиков в воздухе, когда направление мыши совпадает с зажатой клавишей A или D. Ориентир: > 85%.")
+                ),
+                (
+                    Loc.T("Bad Angles", "Bad Angles (Плохие углы)"),
+                    Loc.T("Share of ticks where turn speed exceeds optimal air-acceleration limits (jerks or overly wide turns). Target: < 3%.",
+                          "Доля тиков с рывками мыши или слишком резким поворотом, срывающим ускорение в воздухе. Ориентир: < 3%.")
+                ),
+                (
+                    Loc.T("Overlap (A + D)", "Overlap (Перекрытие A+D)"),
+                    Loc.T("Time spent holding A and D simultaneously. Immediately cancels acceleration in CS2. Target: 0%.",
+                          "Время одновременного зажатия A и D. Мгновенно обнуляет ускорение в CS2. Идеал: 0%.")
+                ),
+                (
+                    Loc.T("Dead Air", "Dead Air (Пустой поворот)"),
+                    Loc.T("Gap between releasing one key and pressing the next while turning in mid-air. Causes lost gain.",
+                          "Пауза между отпусканием одной клавиши и нажатием другой во время поворота мыши.")
+                )
+            };
 
-            cy += cardH + gap;
-            DrawStepCard(cx, cy, cw, cardH,
-                "ШАГ 2: ПЛАВНОСТЬ СИНУСОИДЫ (БЕЗ РЫВКОВ)",
-                "Ведите мышь влево и вправо непрерывной плавной синусоидой. Зелёный шлейф означает идеальную плавность, красный - резкий рывок руки (Jerk).",
-                Theme.NeonGreen);
+            (string Title, string Desc)[] right =
+            {
+                (
+                    Loc.T("Gain Efficiency (EFF)", "Gain Efficiency (EFF)"),
+                    Loc.T("How close your turn velocity stays to the ideal Source 2 air-accel angle across the entire strafe. Target: 80-92%.",
+                          "Насколько точно скорость поворота мыши держится возле идеального угла ускорения Source 2. Ориентир: 80-92%.")
+                ),
+                (
+                    Loc.T("Airpath (AP)", "Airpath (AP)"),
+                    Loc.T("Ratio of total curved path length to straight distance. Lower means cleaner, tighter arcs. Target: 1.015 - 1.028.",
+                          "Отношение длины дуги полета к прямой дистанции. Чем ближе к 1.000, тем меньше лишних виляний. Ориентир: 1.015 - 1.028.")
+                ),
+                (
+                    Loc.T("Strafe Width (WID)", "Strafe Width (Ширина)"),
+                    Loc.T("Total horizontal degrees turned during one strafe. Optimal LJ arcs decay from ~50° on S1 to ~25-35° on mid strafes.",
+                          "Угол поворота мыши за один стрейф в градусах. В сильном LJ ширина плавно сужается с ~50° на 1-м до ~25-35° в середине.")
+                ),
+                (
+                    Loc.T("Pre-Speed (PRE)", "Pre-Speed (Разгон)"),
+                    Loc.T("Ground speed at the exact takeoff tick via smooth pre-strafe. Max in CKZ: 276 u/s, Vanilla: 250 u/s.",
+                          "Скорость на земле в момент отрыва за счет престрейфа. Максимум в CKZ: 276 u/s, Vanilla: 250 u/s.")
+                )
+            };
 
-            cy += cardH + gap;
-            DrawStepCard(cx, cy, cw, cardH,
-                "ШАГ 3: СИНХРОНИЗАЦИЯ A / D (СИНХРА)",
-                "При движении мыши влево - держите [A]. При движении вправо - держите [D]. В момент смены направления сразу отпускайте одну кнопку и жмите другую.",
-                Theme.NeonGold);
+            for (int i = 0; i < left.Length; i++)
+            {
+                int rowH = Math.Max(MeasureStepCardHeight(colW, left[i].Desc), MeasureStepCardHeight(col2W, right[i].Desc));
+                DrawStepCard(cx, cy, colW, rowH, left[i].Title, left[i].Desc);
+                DrawStepCard(c2x, cy, col2W, rowH, right[i].Title, right[i].Desc);
+                cy += rowH + gap;
+            }
 
-            cy += cardH + gap;
-            DrawStepCard(cx, cy, cw, cardH,
-                "ШАГ 4: ТЕМП МЕТРОНОМА И УГОЛ 30-35 ГРАДУСОВ",
-                "Слушайте щелчки звука - это ваш темп. Не размахивайте мышью слишком широко: идеальный угол поворота мыши для CS2 LJ - 30-35 градусов.",
-                Theme.NeonOrange);
+            return cy - startY;
         }
 
-        private void DrawStepCard(int x, int y, int w, int h, string title, string desc, Color accent)
+        private int DrawOneKeyGuideTab(int cx, int cy, int cw, int availH, float scale)
         {
-            // TUI box frame with accent-colored title
-            Theme.DrawTuiFrame(x, y, w, h, title, accent, 11);
-            // Content text below the border row
-            int charH = Theme.GetScaledFontSize(11);
-            Theme.DrawWrappedText(desc, x + 14, y + charH + 6, w - 28, 12, 3, Theme.TextWhite);
+            int startY = cy;
+            int gap = 10;
+
+            (string Title, string Desc)[] steps =
+            {
+                (
+                    Loc.T("1. One-Key Concept (Anchor + Tap)", "1. Суть техники One-Key (База + Тап)"),
+                    Loc.T("Hold one anchor key ([A] or [D]) continuously for the whole jump, and rhythmically tap & release the opposite key on every mouse reversal. Switch between Classic and 1-Key SOCD on the Trainer tab.",
+                          "Зажмите одну базовую клавишу ([A] или [D]) на весь прыжок, а вторую ритмично нажимайте и отпускайте на разворотах мыши. Переключатель режима находится прямо на вкладке Тренажер.")
+                ),
+                (
+                    Loc.T("2. Built-in Virtual SOCD (Last-Input Priority)", "2. Встроенный Virtual SOCD (Приоритет последнего ввода)"),
+                    Loc.T("kzprotool simulates last-input priority internally: pressing the tap key overrides the held anchor, and releasing it instantly resumes the anchor — letting you practice on any keyboard.",
+                          "kzprotool эмулирует приоритет последнего нажатия: при тапе базовая клавиша мгновенно уступает, а при отжатии сразу возвращается — тренироваться можно на любой клавиатуре.")
+                ),
+                (
+                    Loc.T("3. Press Sync vs Release Sync", "3. Press Sync против Release Sync"),
+                    Loc.T("Unlike Classic 2-Key, half of your switches happen on key RELEASE. kzprotool measures Press Sync and Release Sync separately so you can spot late finger lift immediately.",
+                          "В One-Key половина переключений происходит в момент ОТЖАТИЯ клавиши. kzprotool измеряет Press Sync и Release Sync раздельно, чтобы сразу видеть задержку отпускания.")
+                ),
+                (
+                    Loc.T("4. 50/50 Phase Balance", "4. Баланс фаз 50/50"),
+                    Loc.T("Watch the live Phase Balance bar under the telemetry strip. Keeping Anchor and Tap durations close to 50/50 ensures a straight flight path with minimal lateral drift.",
+                          "Следите за шкалой баланса под строкой телеметрии. Равное время базы и тапа (50/50) удерживает ровный полет без увода траектории в сторону.")
+                )
+            };
+
+            for (int i = 0; i < steps.Length; i++)
+            {
+                int cardH = MeasureStepCardHeight(cw, steps[i].Desc);
+                DrawStepCard(cx, cy, cw, cardH, steps[i].Title, steps[i].Desc);
+                cy += cardH + gap;
+            }
+
+            return cy - startY;
         }
 
-        private void DrawGlossaryTab(int cx, int cy, int cw, int availableH, float scale)
+        private static int MeasureStepCardHeight(int w, string desc)
         {
-            int colW = (cw - 14) / 2;
-            int cardCount = 4; // 4 rows per column
-            int gap = 8;
-            int cardH = (availableH - (cardCount - 1) * gap) / cardCount;
-
-            // Column 1
-            int c1Y = cy;
-            DrawTermCard(cx, c1Y, colW, cardH, "SYNC (СИНХРОНИЗАЦИЯ)",
-                "Процент времени полёта, когда поворот мыши совпадает с нажатой клавишей A или D. Норма PRO: > 85%.", Theme.NeonGreen);
-
-            c1Y += cardH + gap;
-            DrawTermCard(cx, c1Y, colW, cardH, "BAD ANGLES (ПЛОХИЕ УГЛЫ / ЗАНОС / РЫВКИ)",
-                "Доля времени, когда мышь разворачивается слишком широко (>40° за мах) или делает резкие рывки (Jerk). В CS2 срывает траекторию и тормозит игрока. Норма: < 3%!", Theme.NeonRed);
-
-            c1Y += cardH + gap;
-            DrawTermCard(cx, c1Y, colW, cardH, "OVERLAP (ПЕРЕКРЫТИЕ КЛАВИШ)",
-                "Время, когда одновременно зажаты [A] и [D]. В CS2 это мгновенно обнуляет ускорение и сбрасывает скорость. Должно быть 0 мс!", Theme.NeonOrange);
-
-            c1Y += cardH + gap;
-            DrawTermCard(cx, c1Y, colW, cardH, "DEAD AIR (ПУСТОЙ ПОВОРОТ)",
-                "Пауза между отпусканием одной клавиши и нажатием другой во время движения мыши. Приводит к потере ускорения.", Theme.NeonGold);
-
-            // Column 2
-            int c2X = cx + colW + 14;
-            int c2Y = cy;
-
-            DrawTermCard(c2X, c2Y, colW, cardH, "STRAFE CADENCE (ТЕМП СТРЕЙФОВ)",
-                "Длительность одного стрейфа в мс (BPM). Стандарт CS2: 8 стрейфов за 800 мс прыжка (по ~90-95 мс на стрейф).", Theme.NeonCyan);
-
-            c2Y += cardH + gap;
-            DrawTermCard(c2X, c2Y, colW, cardH, "STRAFE SWEEP (УГОЛ ПОВОРОТА)",
-                "Амплитуда разворота мыши за один мах. Идеальный угол в CS2: 30-35 градусов. < 25° - мало скорости, > 40° - срыв и потеря.", Theme.NeonCyan);
-
-            c2Y += cardH + gap;
-            DrawTermCard(c2X, c2Y, colW, cardH, "GAIN EFFICIENCY (ПРИРОСТ СКОРОСТИ)",
-                "Набранная скорость в units/sec. При хорошей технике: +12..+16 u/s за каждый стрейф в прыжке.", Theme.NeonPurple);
-
-            c2Y += cardH + gap;
-            DrawTermCard(c2X, c2Y, colW, cardH, "SPEED LOSS (ПОТЕРЯ СКОРОСТИ)",
-                "Потери скорости при контр-стрейфе, зажатии A+D или заносе. При чистом прыжке должно быть строго 0.00 u/s!", Theme.NeonRed);
+            int textH = Theme.MeasureWrappedTextHeight(desc, Math.Max(80, w - 24), 10, 4);
+            return Math.Max(66, textH + 30);
         }
 
-        private void DrawTermCard(int x, int y, int w, int h, string term, string meaning, Color accent)
+        private static void DrawStepCard(int x, int y, int w, int h, string title, string desc)
         {
-            Theme.DrawTuiFrame(x, y, w, h, term, accent, 10);
-            int charH = Theme.GetScaledFontSize(10);
-            Theme.DrawWrappedText(meaning, x + 12, y + charH + 5, w - 24, 11, 3, Theme.TextMuted);
+            Theme.DrawVguiGroupBox(x, y, w, h, title);
+            Theme.BeginClip(x + 8, y + 18, w - 16, Math.Max(10, h - 22));
+            Theme.DrawWrappedText(desc, x + 12, y + 20, w - 24, 10, 4, Theme.TextWhite);
+            Theme.EndClip();
         }
     }
 }

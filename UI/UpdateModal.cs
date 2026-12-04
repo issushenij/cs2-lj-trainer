@@ -1,5 +1,5 @@
 using System;
-using System.Numerics;
+using System.Text.RegularExpressions;
 using Raylib_cs;
 using LJTrainer.Core;
 
@@ -7,103 +7,97 @@ namespace LJTrainer.UI
 {
     public static class UpdateModal
     {
+        public static bool IsOpen => UpdateManager.ShowUpdatePrompt || UpdateManager.IsDownloading;
+
         public static void Draw(int screenWidth, int screenHeight, float scale, bool inputActive = true)
         {
-            if (!UpdateManager.ShowUpdatePrompt && !UpdateManager.IsDownloading) return;
+            if (!IsOpen) return;
 
-            // Semi-transparent backdrop overlay
-            Raylib.DrawRectangle(0, 0, screenWidth, screenHeight, new Color(0, 0, 0, 215));
+            float uiS = MathF.Min(Math.Clamp(scale, 0.85f, 1.3f), 1.2f);
 
-            int popW = Math.Min((int)(720 * scale), screenWidth - 40);
-            int popH = Math.Min((int)(420 * scale), screenHeight - 40);
+            Raylib.DrawRectangle(0, 0, screenWidth, screenHeight, new Color((byte)0, (byte)0, (byte)0, (byte)165));
+
+            int popW = Math.Min((int)(640 * uiS), screenWidth - 40);
+            int popH = Math.Min((int)(390 * uiS), screenHeight - 40);
             int popX = (screenWidth - popW) / 2;
             int popY = (screenHeight - popH) / 2;
 
-            // TUI Modal Frame
-            Theme.DrawTuiFrame(popX, popY, popW, popH, "UPDATE AVAILABLE", Theme.NeonGold, 12, false);
+            Theme.DrawBackdropBlur(popX, popY, popW, popH, 4);
+            Theme.DrawVguiOutset(popX, popY, popW, popH, Theme.BgDark);
 
-            // Header bar
-            int headH = (int)(44 * scale);
-            Raylib.DrawRectangle(popX, popY, popW, headH, Theme.BgPanelHeader);
-            Raylib.DrawLine(popX, popY + headH, popX + popW, popY + headH, Theme.Border);
+            int headH = (int)(32 * uiS);
+            Raylib.DrawRectangle(popX + 1, popY + 1, popW - 2, headH, Theme.BgPanelHeader);
+            Raylib.DrawLine(popX + 1, popY + headH, popX + popW - 2, popY + headH, Theme.BevelDark);
 
-            string title = "NEW UPDATE AVAILABLE";
-            Theme.DrawText(title, popX + 16, popY + (headH - Theme.GetScaledFontSize(13)) / 2, 13, Theme.NeonGold);
+            string title = Loc.T("kzprotool — Update Available", "kzprotool — Доступно обновление");
+            Theme.DrawText(title, popX + 12, popY + (headH - Theme.GetScaledFontSize(11)) / 2, 11, Theme.NeonCyan);
 
             var rel = UpdateManager.LatestRelease;
-            string newVer = rel?.TagName ?? "new version";
+            string newVer = rel?.TagName ?? Loc.T("new version", "новая версия");
 
-            int curY = popY + headH + (int)(18 * scale);
+            int curY = popY + headH + 12;
+            string verText = Loc.T($"Current: {UpdateManager.CurrentVersion}  ->  New: {newVer}", $"Текущая: {UpdateManager.CurrentVersion}  ->  Новая: {newVer}");
+            Theme.DrawText(verText, popX + 14, curY, 11, Theme.NeonGold);
+            curY += Theme.GetScaledFontSize(11) + 10;
 
-            // Version info
-            string verText = $"current: {UpdateManager.CurrentVersion}   -->   new: {newVer}";
-            Theme.DrawText(verText, popX + 16, curY, 13, Theme.NeonCyan);
-            curY += (int)(28 * scale);
-
-            // Clean & Parse Changelog
             string rawBody = rel?.Body ?? "";
             string cleanBody = CleanMarkdown(rawBody);
-
             if (string.IsNullOrWhiteSpace(cleanBody))
             {
-                cleanBody = "• Новые тиры блоков и рекорды блоков\n• Поддержка рекордов Sideways и Backwards\n• Обновленный интерфейс и оптимизация физики";
+                cleanBody = Loc.T(
+                    "- Updated interface and optimizations\n- Improved overlay performance and telemetry",
+                    "- Обновленный интерфейс и оптимизация\n- Улучшенная работа оверлея и телеметрии");
             }
 
-            // Changelog header
-            Theme.DrawText("Changelog:", popX + 16, curY, 11, Theme.TextMuted);
-            curY += (int)(18 * scale);
+            Theme.DrawText(Loc.T("Changelog:", "Список изменений:"), popX + 14, curY, 10, Theme.TextMuted);
+            curY += Theme.GetScaledFontSize(10) + 6;
 
-            // Changelog box - TUI style
-            int logBoxW = popW - 36;
-            int logBoxH = (int)(160 * scale);
-            Raylib.DrawRectangle(popX + 16, curY, logBoxW, logBoxH, new Color(4, 6, 10, 240));
-            Raylib.DrawRectangleLines(popX + 16, curY, logBoxW, logBoxH, Theme.Border);
+            int btnH = (int)(30 * uiS);
+            int btnY = popY + popH - btnH - 12;
+            int noticeH = Theme.GetScaledFontSize(10) + 10;
 
+            int logBoxW = popW - 28;
+            int logBoxH = Math.Max(60, btnY - curY - noticeH - 10);
+            Theme.DrawVguiInset(popX + 14, curY, logBoxW, logBoxH, Theme.BgDeepWell);
+
+            Theme.BeginClip(popX + 18, curY + 4, logBoxW - 8, logBoxH - 8);
             string[] lines = cleanBody.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
             int lineY = curY + 8;
-            for (int i = 0; i < lines.Length && lineY + (int)(22 * scale) <= curY + logBoxH - 8; i++)
+            for (int i = 0; i < lines.Length && lineY < curY + logBoxH - 6; i++)
             {
                 string line = lines[i].Trim();
                 if (string.IsNullOrEmpty(line)) continue;
                 if (!line.StartsWith("-") && !line.StartsWith("*")) line = "- " + line;
-                Theme.DrawText(line, popX + 28, lineY, 11, Theme.TextWhite);
-                lineY += (int)(22 * scale);
+                lineY += Theme.DrawWrappedText(line, popX + 22, lineY, logBoxW - 18, 10, 3, Theme.TextWhite);
             }
+            Theme.EndClip();
 
-            curY += logBoxH + (int)(12 * scale);
-
-            // Safety notice
-            string notice = "[OK] All records, settings and profile are preserved.";
-            Theme.DrawText(notice, popX + 16, curY, 11, Theme.NeonGreen);
+            int noticeY = curY + logBoxH + 8;
+            string notice = Loc.T("All records, settings, and profile data are preserved automatically.", "Все рекорды, настройки и профиль сохраняются автоматически.");
+            Theme.DrawText(Theme.TruncateText(notice, popW - 28, 9), popX + 14, noticeY, 9, Theme.NeonGreen);
 
             if (UpdateManager.IsDownloading)
             {
-                int pbX = popX + 16;
-                int pbY = popY + popH - (int)(50 * scale);
-                int pbW = popW - 32;
-                int pbH = (int)(28 * scale);
-
-                Raylib.DrawRectangle(pbX, pbY, pbW, pbH, new Color(4, 8, 16, 255));
-                Raylib.DrawRectangleLines(pbX, pbY, pbW, pbH, Theme.Border);
-
-                int fillW = (int)(pbW * UpdateManager.DownloadProgress);
+                int pbX = popX + 14;
+                int pbW = popW - 28;
+                Theme.DrawVguiInset(pbX, btnY, pbW, btnH, Theme.BgDeepWell);
+                float prog = Math.Clamp(UpdateManager.DownloadProgress, 0f, 1f);
+                int fillW = (int)((pbW - 4) * prog);
                 if (fillW > 2)
-                    Raylib.DrawRectangle(pbX + 1, pbY + 1, fillW - 2, pbH - 2, new Color(0, 100, 200, 200));
-
-                string progText = $"downloading... {UpdateManager.DownloadProgress * 100:F0}%";
-                int progW = Theme.MeasureText(progText, 11);
-                Theme.DrawText(progText, pbX + (pbW - progW) / 2, pbY + (pbH - Theme.GetScaledFontSize(11)) / 2, 11, Theme.NeonCyan);
+                    Raylib.DrawRectangle(pbX + 2, btnY + 2, fillW, btnH - 4, Theme.NeonCyan);
+                string progText = Loc.T($"Downloading... {prog * 100:F0}%", $"Загрузка... {prog * 100:F0}%");
+                int progW = Theme.MeasureText(progText, 10);
+                Theme.DrawText(progText, pbX + (pbW - progW) / 2, btnY + (btnH - Theme.GetScaledFontSize(10)) / 2, 10, Theme.TextWhite);
             }
             else
             {
-                int btnH = (int)(38 * scale);
-                int btnW = (popW - 52) / 2;
-                int btnY = popY + popH - btnH - 14;
+                int gap = 10;
+                int btnW = (popW - 28 - gap) / 2;
 
-                if (Theme.DrawButton(popX + 16, btnY, btnW, btnH, "[UPDATE NOW]", true, 12, enabled: inputActive))
+                if (Theme.DrawButton(popX + 14, btnY, btnW, btnH, Loc.T("Update Now", "Обновить сейчас"), true, 10, enabled: inputActive))
                     _ = UpdateManager.PerformInAppUpdateAsync();
 
-                if (Theme.DrawButton(popX + 16 + btnW + 10, btnY, btnW, btnH, "[LATER]", false, 12, enabled: inputActive))
+                if (Theme.DrawButton(popX + 14 + btnW + gap, btnY, btnW, btnH, Loc.T("Later", "Позже"), false, 10, enabled: inputActive))
                     UpdateManager.ShowUpdatePrompt = false;
             }
         }
@@ -111,22 +105,13 @@ namespace LJTrainer.UI
         private static string CleanMarkdown(string text)
         {
             if (string.IsNullOrEmpty(text)) return "";
-            
-            // Remove markdown heading tokens and bold markers
             string res = text
                 .Replace("###", "")
                 .Replace("##", "")
                 .Replace("#", "")
                 .Replace("**", "")
-                .Replace("`", "")
-                .Replace("🚀", "")
-                .Replace("🔄", "")
-                .Replace("🏆", "")
-                .Replace("🕹️", "")
-                .Replace("🎨", "")
-                .Replace("🧗", "")
-                .Replace("🧱", "");
-
+                .Replace("`", "");
+            res = Regex.Replace(res, @"[\uD800-\uDBFF][\uDC00-\uDFFF]|[\u2600-\u27BF\uFE0F]", "");
             return res.Trim();
         }
     }

@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Linq;
 using System.Numerics;
 using Raylib_cs;
 using LJTrainer.Core;
@@ -39,6 +38,9 @@ namespace LJTrainer.Modes
         public float EstLoss;
         public bool IsOptimalAngle;
         public bool IsOptimalPace;
+        public bool IsOneKey;
+        public bool IsTapPhase;
+        public float ReversalLagMs;
     }
 
     public class CadenceLabMode
@@ -66,6 +68,28 @@ namespace LJTrainer.Modes
         private bool? _currentStrafeIsRight = null;
         private float _lastReversalBallX = 0.0f;
 
+        // One-Key Real-time Analytics & Diagnostics
+        private int _pressSyncTicks = 0;
+        private int _pressTotalTicks = 0;
+        private int _releaseSyncTicks = 0;
+        private int _releaseTotalTicks = 0;
+        private float _anchorTimeMs = 0.0f;
+        private float _tapTimeMs = 0.0f;
+        private float _anchorLostAnim = 0.0f;
+        private int _anchorLostCount = 0;
+
+        public float OneKeyPressSyncPct => _pressTotalTicks > 0 ? (float)_pressSyncTicks / _pressTotalTicks * 100.0f : 0.0f;
+        public float OneKeyReleaseSyncPct => _releaseTotalTicks > 0 ? (float)_releaseSyncTicks / _releaseTotalTicks * 100.0f : 0.0f;
+        public float OneKeyTapDutyPct
+        {
+            get
+            {
+                float total = _anchorTimeMs + _tapTimeMs;
+                return total > 0.0f ? (_tapTimeMs / total * 100.0f) : 50.0f;
+            }
+        }
+        public float OneKeyAnchorDutyPct => 100.0f - OneKeyTapDutyPct;
+
         // Screen Edge Glow Gradient Vignette State (Left & Right Reversal Feedback)
         private float _leftEdgeGlowAlpha = 0.0f;
         private Color _leftEdgeGlowColor = Theme.NeonGreen;
@@ -82,28 +106,31 @@ namespace LJTrainer.Modes
         // Pending tooltip for top-most deferred render
         private (int x, int y, string title, string desc, string bench)? _pendingTooltip = null;
 
-        // Real-Time Intelligent Strafe Sync Coach / Advisor State (No flickering, rolling window analytics)
-        private string _coachAdviceCurrent = "Выполните 3-5 стрейфов для калибровки и анализа вашей синхронизации...";
+        // Real-Time Intelligent Strafe Sync Coach / Advisor State
+        private string _coachAdviceCurrent = "";
         private string _coachAdviceTarget = "";
-        private Color _coachAdviceColor = Theme.TextMuted;
-        private Color _coachAdviceTargetColor = Theme.TextMuted;
+        private Color _coachAdviceColor = Theme.HudMuted;
+        private Color _coachAdviceTargetColor = Theme.HudMuted;
         private float _coachFadeAlpha = 1.0f;
         private float _coachUpdateTimer = 0.0f;
+        private AppLanguage _lastCoachLang = AppLanguage.En;
 
-        // Previous delta for jerk / smoothness computation
-        private float _prevDeltaYaw = 0.0f;
+        // Frame-rate independent angular velocity state (deg/s) for jerk computation
+        private float _prevYawRate = 0.0f;
 
         // History of completed strafes
         private readonly List<CompletedStrafeRecord> _recentStrafes = new();
         public IReadOnlyList<CompletedStrafeRecord> RecentStrafes => _recentStrafes;
-        private const int MaxStrafeHistory = 20;
+        private const int MaxStrafeHistory = 30;
+        private float _historyScrollY = 0.0f;
 
-        // Active Rolling Sync buffer
+        // Active Rolling Sync buffer with O(1) running true count
         private readonly Queue<bool> _activeSyncBuffer = new();
+        private int _syncBufferTrueCount = 0;
         private float _liveRollingSyncPct = 0.0f;
         private float _smoothedAvgSync = 0.0f;
 
-        // Idle / Stray Mouse Movement Filter (Ignore random mouse twitches when not pressing A/D)
+        // Idle / Stray Mouse Movement Filter
         private float _timeSinceLastMovementKey = 0.0f;
         private bool _currentStrafeHadMovementKey = false;
         private bool _isIdleStandby = false;
@@ -122,34 +149,24 @@ namespace LJTrainer.Modes
         private float _keyAnimD = 0.0f;
         private float _keyAnimDuck = 0.0f;
         private float _keyAnimJump = 0.0f;
-        private float _ambientTime = 0.0f;
-
-        // Structured 5-Minute Daily Routine State
-        public int RoutinePhase { get; private set; } = 0; // 0 = Warmup, 1 = Angles, 2 = Sprint, 3 = Exam, 4 = Results
-        public float RoutineTimer { get; private set; } = 0.0f;
-        public readonly List<float> RoutineExamDistances = new();
-        public bool ShowRoutineResultsModal { get; set; } = false;
 
         // Zen Mode Auto-fade
         private float _zenFadeAlpha = 1.0f;
 
-        // Flight Attempt Simulation State
-        public bool FlightActive { get; private set; } = false;
-        public float FlightAirTime { get; private set; } = 0.0f;
-        public float FlightSimSpeed { get; private set; } = 276.0f;
-        public float FlightSimDistance { get; private set; } = 0.0f;
-        public string FlightResultRating { get; private set; } = "";
-        public readonly List<TickSample> FlightSamples = new();
-
         public CadenceLabMode()
         {
-            _ballPos = new Vector2(690, 360);
+            _ballPos = Vector2.Zero;
         }
 
         public void Reset()
         {
+            int sw = Raylib.GetScreenWidth();
+            int sh = Raylib.GetScreenHeight();
+            _ballPos = sw > 0 && sh > 0 ? new Vector2(sw / 2.0f, sh * 0.34f) : new Vector2(690, 300);
+
             _totalStrafesCompleted = 0;
             _perfectStreak = 0;
+            _bestStreak = 0;
             _currentStrafeTimer = 0.0f;
             _currentStrafeAccumAngle = 0.0f;
             _currentStrafeSyncTicks = 0;
@@ -158,40 +175,64 @@ namespace LJTrainer.Modes
             _currentStrafeGain = 0.0f;
             _currentStrafeLoss = 0.0f;
             _currentStrafeIsRight = null;
-            _prevDeltaYaw = 0.0f;
+            _lastReversalBallX = 0.0f;
+            _prevYawRate = 0.0f;
+            _pressSyncTicks = 0;
+            _pressTotalTicks = 0;
+            _releaseSyncTicks = 0;
+            _releaseTotalTicks = 0;
+            _anchorTimeMs = 0.0f;
+            _tapTimeMs = 0.0f;
+            _anchorLostAnim = 0.0f;
+            _anchorLostCount = 0;
+            _lastOverlapTimer = 0.0f;
+            _lastDeadAirTimer = 0.0f;
+            _timeSinceLastMovementKey = 0.0f;
+            _currentStrafeHadMovementKey = false;
+            _isIdleStandby = false;
             _recentStrafes.Clear();
+            _historyScrollY = 0.0f;
             _activeSyncBuffer.Clear();
+            _syncBufferTrueCount = 0;
             _liveRollingSyncPct = 0.0f;
             _smoothedAvgSync = 0.0f;
             _metroTimer = 0.0f;
+            _metroPulseAnim = 0.0f;
             _trail.Clear();
             _particles.Clear();
+            _reversalFeedbackText = "";
             _reversalFeedbackAnim = 0.0f;
             _leftEdgeGlowAlpha = 0.0f;
             _rightEdgeGlowAlpha = 0.0f;
-            _coachAdviceCurrent = "Выполните 3-5 стрейфов для калибровки и анализа вашей синхронизации...";
+            _coachAdviceCurrent = "";
             _coachAdviceTarget = "";
-            _coachAdviceColor = Theme.TextMuted;
-            _coachAdviceTargetColor = Theme.TextMuted;
+            _coachAdviceColor = Theme.HudMuted;
+            _coachAdviceTargetColor = Theme.HudMuted;
             _coachFadeAlpha = 1.0f;
-            _coachUpdateTimer = 0.0f;
-            FlightActive = false;
-            FlightAirTime = 0.0f;
-            FlightSimDistance = 0.0f;
-            FlightSamples.Clear();
+            _coachUpdateTimer = 5.0f;
+        }
+
+        private float GetRecentAverage(Func<CompletedStrafeRecord, float> selector, int maxCount = int.MaxValue)
+        {
+            int count = Math.Min(_recentStrafes.Count, maxCount);
+            if (count == 0) return 0.0f;
+            float sum = 0.0f;
+            for (int i = 0; i < count; i++) sum += selector(_recentStrafes[i]);
+            return sum / count;
         }
 
         public void Update(float frameDt)
         {
             var inp = InputManager.Instance;
             var cfg = AppConfig.Instance;
+            float safeDt = Math.Clamp(frameDt, 0.0005f, 0.1f);
 
             int screenW = Raylib.GetScreenWidth();
             int screenH = Raylib.GetScreenHeight();
 
-            if (_ballPos == Vector2.Zero)
+            if (_ballPos == Vector2.Zero && screenW > 0 && screenH > 0)
             {
-                _ballPos = new Vector2(screenW / 2.0f, screenH * 0.35f);
+                _ballPos = new Vector2(screenW / 2.0f, screenH * 0.34f);
             }
 
             if (inp.KeyRestart)
@@ -200,25 +241,80 @@ namespace LJTrainer.Modes
                 return;
             }
 
-            // Metronome pacing timer (only in fixed metronome flow mode)
-            float beatInterval = cfg.TargetStrafeDurationMs / 1000.0f;
-            _ambientTime += frameDt;
+            // Frame-rate independent key spring animations & visual decay (always active for crisp UI feel)
+            float keySmooth = 1.0f - MathF.Exp(-26.0f * safeDt);
+            _keyAnimW    += ((inp.KeyW    ? 1.0f : 0.0f) - _keyAnimW)    * keySmooth;
+            _keyAnimA    += ((inp.KeyA    ? 1.0f : 0.0f) - _keyAnimA)    * keySmooth;
+            _keyAnimS    += ((inp.KeyS    ? 1.0f : 0.0f) - _keyAnimS)    * keySmooth;
+            _keyAnimD    += ((inp.KeyD    ? 1.0f : 0.0f) - _keyAnimD)    * keySmooth;
+            _keyAnimDuck += ((inp.KeyDuck ? 1.0f : 0.0f) - _keyAnimDuck) * keySmooth;
+            _keyAnimJump += ((inp.KeyJump ? 1.0f : 0.0f) - _keyAnimJump) * keySmooth;
+
+            _metroPulseAnim       = MathF.Max(0.0f, _metroPulseAnim - safeDt * 6.0f);
+            _anchorLostAnim       = MathF.Max(0.0f, _anchorLostAnim - safeDt * 2.0f);
+            _reversalFeedbackAnim = MathF.Max(0.0f, _reversalFeedbackAnim - safeDt * 0.8f);
+            _leftEdgeGlowAlpha    = MathF.Max(0.0f, _leftEdgeGlowAlpha - safeDt * 1.5f);
+            _rightEdgeGlowAlpha   = MathF.Max(0.0f, _rightEdgeGlowAlpha - safeDt * 1.5f);
+
+            // Update trail ages & reversal particles
+            for (int i = 0; i < _trail.Count; i++)
+            {
+                var tp = _trail[i];
+                tp.Age += safeDt;
+                _trail[i] = tp;
+            }
+            for (int i = _particles.Count - 1; i >= 0; i--)
+            {
+                var p = _particles[i];
+                p.Pos += p.Vel * safeDt;
+                p.Life -= safeDt * 2.5f;
+                if (p.Life <= 0.0f) _particles.RemoveAt(i);
+                else _particles[i] = p;
+            }
+
+            // Smooth advice text crossfade
+            if (!string.IsNullOrEmpty(_coachAdviceTarget) && _coachAdviceTarget != _coachAdviceCurrent)
+            {
+                _coachFadeAlpha = MathF.Max(0.0f, _coachFadeAlpha - safeDt * 2.5f);
+                if (_coachFadeAlpha <= 0.02f)
+                {
+                    _coachAdviceCurrent = _coachAdviceTarget;
+                    _coachAdviceColor = _coachAdviceTargetColor;
+                }
+            }
+            else
+            {
+                _coachFadeAlpha = MathF.Min(1.0f, _coachFadeAlpha + safeDt * 2.5f);
+            }
+
+            // Pause / Unlocked Cursor Guard: do NOT accumulate strafe ticks, timers, or move ball while paused
+            if (!IsTrainingRunning || !inp.CursorLocked)
+            {
+                _metroTimer = 0.0f;
+                _prevYawRate = 0.0f;
+                float zenRestore = 1.0f - MathF.Exp(-8.0f * safeDt);
+                _zenFadeAlpha += (1.0f - _zenFadeAlpha) * zenRestore;
+                return;
+            }
 
             bool runMetronome = cfg.MetronomeEnabled;
+            bool isOneKey = cfg.Technique == StrafeTechnique.OneKey;
+            float beatInterval = MathF.Max(0.03f, cfg.TargetStrafeDurationMs / 1000.0f);
 
-            if (IsTrainingRunning && runMetronome)
+            // Metronome pacing timer
+            if (runMetronome)
             {
-                _metroTimer += frameDt;
-
+                _metroTimer += safeDt;
                 if (_metroTimer >= beatInterval)
                 {
                     _metroTimer -= beatInterval;
                     _metroSideRight = !_metroSideRight;
                     _metroPulseAnim = 1.0f;
 
-                    if (cfg.SoundEnabled && inp.CursorLocked)
+                    if (cfg.SoundEnabled)
                     {
-                        AudioEngine.PlayMetronomeTick(cfg.SoundPresetIndex, _metroSideRight);
+                        bool isTapSide = isOneKey ? (_metroSideRight == (inp.OneKeyAnchorKey != 'D')) : _metroSideRight;
+                        AudioEngine.PlayMetronomeTick(cfg.SoundPresetIndex, _metroSideRight, isOneKey, isTapSide);
                     }
                 }
             }
@@ -226,34 +322,23 @@ namespace LJTrainer.Modes
             {
                 _metroTimer = 0.0f;
             }
-            _metroPulseAnim = MathF.Max(0.0f, _metroPulseAnim - frameDt * 6.0f);
 
-            // CS2 Mouse Delta (Degrees):
+            // CS2 Mouse Delta (Degrees)
             float deltaYaw = inp.DeltaYawDegrees;
             float rawDeltaX = inp.RawDeltaX;
-            float rawDeltaY = inp.RawDeltaY;
 
-            // Move free follower ball on screen using CS2 angular yaw / pitch mapping:
-            // At 90 deg CS2 FOV on screenW, deltaYaw rotates across the monitor proportional to sensitivity!
+            // Move free follower ball on screen using CS2 angular yaw / pitch mapping
             float fovDegrees = 90.0f;
             float pxPerDegreeX = (screenW * 0.95f) / fovDegrees;
             float pxPerDegreeY = (screenH * 0.85f) / 70.0f;
             float ballDeltaX = deltaYaw * pxPerDegreeX;
             float ballDeltaY = -inp.DeltaPitchDegrees * pxPerDegreeY;
 
-            _ballPos.X = Math.Clamp(_ballPos.X + ballDeltaX, 30.0f, screenW - 30.0f);
-            _ballPos.Y = Math.Clamp(_ballPos.Y + ballDeltaY, 60.0f, screenH - 50.0f);
+            _ballPos.X = Math.Clamp(_ballPos.X + ballDeltaX, 30.0f, Math.Max(31.0f, screenW - 30.0f));
+            _ballPos.Y = Math.Clamp(_ballPos.Y + ballDeltaY, 60.0f, Math.Max(61.0f, screenH - 50.0f));
 
-            // Key Spring Animations
-            _keyAnimW += ((inp.KeyW ? 1.0f : 0.0f) - _keyAnimW) * 0.35f;
-            _keyAnimA += ((inp.KeyA ? 1.0f : 0.0f) - _keyAnimA) * 0.40f;
-            _keyAnimS += ((inp.KeyS ? 1.0f : 0.0f) - _keyAnimS) * 0.35f;
-            _keyAnimD += ((inp.KeyD ? 1.0f : 0.0f) - _keyAnimD) * 0.40f;
-            _keyAnimDuck += ((inp.KeyDuck ? 1.0f : 0.0f) - _keyAnimDuck) * 0.35f;
-            _keyAnimJump += ((inp.KeyJump ? 1.0f : 0.0f) - _keyAnimJump) * 0.35f;
-
-            // Key Engagement & Auto-Idle Standby Detection (Filters out wandering mouse without keys)
-            bool isKeyEngaged = inp.KeyA || inp.KeyD || inp.KeyJump || inp.KeyDuck;
+            // Strafe Key Engagement (only A/D count for strafe engagement, not Jump/Duck)
+            bool isKeyEngaged = inp.KeyA || inp.KeyD;
             if (isKeyEngaged)
             {
                 _timeSinceLastMovementKey = 0.0f;
@@ -262,7 +347,7 @@ namespace LJTrainer.Modes
             }
             else
             {
-                _timeSinceLastMovementKey += frameDt;
+                _timeSinceLastMovementKey += safeDt;
                 if (_timeSinceLastMovementKey > 1.8f)
                 {
                     _isIdleStandby = true;
@@ -270,52 +355,66 @@ namespace LJTrainer.Modes
             }
 
             // Overlap & Dead Air micro-detection
-            bool isOverlap = inp.KeyA && inp.KeyD;
-            bool isDeadAir = !inp.KeyA && !inp.KeyD && (MathF.Abs(deltaYaw) > 0.015f || MathF.Abs(rawDeltaX) > 0.5f);
+            bool isOverlap = isOneKey ? false : (inp.KeyA && inp.KeyD);
+            bool isDeadAir = !inp.EffectiveKeyA && !inp.EffectiveKeyD && (MathF.Abs(deltaYaw) > 0.015f || MathF.Abs(rawDeltaX) > 0.5f);
 
-            if (isOverlap && !_isIdleStandby) _lastOverlapTimer += frameDt * 1000.0f;
-            if (isDeadAir && !_isIdleStandby) _lastDeadAirTimer += frameDt * 1000.0f;
+            if (isOverlap && !_isIdleStandby) _lastOverlapTimer += safeDt * 1000.0f;
+            if (isDeadAir && !_isIdleStandby) _lastDeadAirTimer += safeDt * 1000.0f;
 
-            // Compute Motion Smoothness & Jerk:
-            float jerk = MathF.Abs(deltaYaw - _prevDeltaYaw);
-            _prevDeltaYaw = deltaYaw;
+            // One-Key Anchor lost warning
+            if (isOneKey && inp.OneKeyAnchorLost)
+            {
+                _anchorLostAnim = 1.0f;
+                _anchorLostCount++;
+            }
+
+            // Frame-rate independent angular velocity (deg/s) & jerk (deg/s^2)
+            float yawRate = deltaYaw / safeDt;
+            float yawAccel = MathF.Abs(yawRate - _prevYawRate) / safeDt;
+            _prevYawRate = yawRate;
 
             bool isMovingLeft = deltaYaw < -0.015f || rawDeltaX < -0.5f;
             bool isMovingRight = deltaYaw > 0.015f || rawDeltaX > 0.5f;
-            bool hasActiveInput = inp.KeyA || inp.KeyD || (MathF.Abs(deltaYaw) > 0.015f && !_isIdleStandby);
+            bool hasActiveInput = inp.KeyA || inp.KeyD || inp.EffectiveKeyA || inp.EffectiveKeyD || (MathF.Abs(deltaYaw) > 0.015f && !_isIdleStandby);
 
-            // Sync Condition:
-            bool isSync = (inp.KeyA && !inp.KeyD && isMovingLeft) ||
-                          (inp.KeyD && !inp.KeyA && isMovingRight);
+            // Sync Condition (Calculated with Virtual SOCD / Effective Keys)
+            bool isSync = (inp.EffectiveKeyA && !inp.EffectiveKeyD && isMovingLeft) ||
+                          (inp.EffectiveKeyD && !inp.EffectiveKeyA && isMovingRight);
 
-            // Bad Angle / Sudden Jerk check:
-            bool isBadAngle = (jerk > 6.5f) || (inp.KeyA && isMovingRight) || (inp.KeyD && isMovingLeft) || isOverlap;
+            // Bad Angle / Sudden Jerk check (frame-rate independent)
+            bool isSuddenJerk = yawAccel > 22000.0f && MathF.Abs(deltaYaw) > 1.2f;
+            bool isBadAngle = isSuddenJerk || (inp.EffectiveKeyA && isMovingRight) || (inp.EffectiveKeyD && isMovingLeft) || isOverlap;
+
+            // Track One-Key Press vs Release Sync and Phase Durations
+            if (isOneKey && hasActiveInput)
+            {
+                if (inp.OneKeyTapDown)
+                {
+                    _tapTimeMs += safeDt * 1000.0f;
+                    _pressTotalTicks++;
+                    if (isSync) _pressSyncTicks++;
+                }
+                else if (inp.OneKeyAnchorHeld)
+                {
+                    _anchorTimeMs += safeDt * 1000.0f;
+                    _releaseTotalTicks++;
+                    if (isSync) _releaseSyncTicks++;
+                }
+            }
 
             // Smoothness Score: 1.0 (smooth harmonic motion) down to 0.0 (jerky/desync)
-            float smoothness = 0.0f;
-            if (isSync)
-            {
-                smoothness = Math.Clamp(1.0f - (jerk / 8.0f), 0.25f, 1.0f);
-            }
+            float smoothness = isSync ? Math.Clamp(1.0f - (yawAccel / 28000.0f), 0.25f, 1.0f) : 0.0f;
 
-            // Determine Trail Color:
+            // Determine Trail Color
             Color trailCol;
             if (isBadAngle || (!isSync && hasActiveInput))
-            {
                 trailCol = Theme.NeonRed;
-            }
             else if (smoothness >= 0.75f)
-            {
                 trailCol = Theme.NeonGreen;
-            }
             else if (smoothness >= 0.40f)
-            {
                 trailCol = Theme.NeonCyan;
-            }
             else
-            {
                 trailCol = Theme.NeonGold;
-            }
 
             // Add point to trail
             if (hasActiveInput || _trail.Count == 0 || Vector2.Distance(_ballPos, _trail[0].Pos) > 4.0f)
@@ -334,111 +433,74 @@ namespace LJTrainer.Modes
                 }
             }
 
-            // Update trail ages
-            for (int i = 0; i < _trail.Count; i++)
-            {
-                var tp = _trail[i];
-                tp.Age += frameDt;
-                _trail[i] = tp;
-            }
-
-            // Update reversal particles
-            for (int i = _particles.Count - 1; i >= 0; i--)
-            {
-                var p = _particles[i];
-                p.Pos += p.Vel * frameDt;
-                p.Life -= frameDt * 2.5f;
-                if (p.Life <= 0.0f)
-                {
-                    _particles.RemoveAt(i);
-                }
-                else
-                {
-                    _particles[i] = p;
-                }
-            }
-
-            // Update active rolling sync buffer
+            // Update active rolling sync buffer in O(1)
             if (hasActiveInput)
             {
                 _activeSyncBuffer.Enqueue(isSync);
+                if (isSync) _syncBufferTrueCount++;
                 if (_activeSyncBuffer.Count > 160)
                 {
-                    _activeSyncBuffer.Dequeue();
+                    if (_activeSyncBuffer.Dequeue()) _syncBufferTrueCount--;
                 }
             }
 
             if (_activeSyncBuffer.Count > 0)
             {
-                int syncCount = _activeSyncBuffer.Count(s => s);
-                _liveRollingSyncPct = (float)syncCount / _activeSyncBuffer.Count * 100.0f;
+                _liveRollingSyncPct = (float)_syncBufferTrueCount / _activeSyncBuffer.Count * 100.0f;
             }
             else if (_recentStrafes.Count > 0)
             {
-                _liveRollingSyncPct = _recentStrafes.Average(s => s.SyncPct);
+                _liveRollingSyncPct = GetRecentAverage(s => s.SyncPct);
             }
 
-            float targetAvgSync = _recentStrafes.Count > 0 ? _recentStrafes.Average(s => s.SyncPct) : _liveRollingSyncPct;
-            _smoothedAvgSync += (targetAvgSync - _smoothedAvgSync) * 0.12f;
+            float targetAvgSync = _recentStrafes.Count > 0 ? GetRecentAverage(s => s.SyncPct) : _liveRollingSyncPct;
+            float avgSmooth = 1.0f - MathF.Exp(-8.0f * safeDt);
+            _smoothedAvgSync += (targetAvgSync - _smoothedAvgSync) * avgSmooth;
 
-            // Physical CS2 Air Acceleration Gain & Loss Calculation:
+            // Physical CS2 Air Acceleration Gain & Loss Calculation (Source Engine scalar formula)
+            float tickrate = MathF.Max(64.0f, cfg.Tickrate);
+            float tickDt = 1.0f / tickrate;
             float nominalAirAccel = cfg.AirAccelerate; // 100 in CKZ, 12 in Vanilla
-            float maxTickGain = (nominalAirAccel * 30.0f / 128.0f) * 0.92f;
+            const float wishSpeed = 30.0f;
+            const float refSpeed = 290.0f;
+            float accelStep = MathF.Min(wishSpeed, nominalAirAccel * wishSpeed * tickDt);
+            float maxGainPerTick = MathF.Max(0.0f, MathF.Sqrt(refSpeed * refSpeed + 2.0f * accelStep * wishSpeed - accelStep * accelStep) - refSpeed);
 
             if (isSync && MathF.Abs(deltaYaw) > 0.015f)
             {
-                // Optimal angular sweep efficiency: sweet spot around ~30-35 deg per strafe
-                float absTurn = MathF.Abs(deltaYaw);
-                float angleEff = Math.Clamp(1.0f - MathF.Abs(absTurn - 0.26f) * 1.6f, 0.45f, 1.0f);
-                float tickGain = maxTickGain * angleEff * (frameDt * 128.0f);
-                _currentStrafeGain += Math.Clamp(tickGain, 0.0f, 2.5f);
+                // Optimal angular turn rate in CS2 LJ at ~290-330 u/s is ~320-380 deg/s
+                float absRate = MathF.Abs(yawRate);
+                float angleEff = Math.Clamp(1.0f - MathF.Abs(absRate - 340.0f) / 480.0f, 0.35f, 1.0f);
+                float tickGain = maxGainPerTick * angleEff * (safeDt / tickDt);
+                _currentStrafeGain += Math.Clamp(tickGain, 0.0f, 3.0f);
             }
-            else
+            else if (hasActiveInput)
             {
-                // Direct Physical Losses:
                 float tickLoss = 0.0f;
-
-                // 1. Counter-strafe (holding opposite key against mouse direction):
-                if ((inp.KeyA && isMovingRight) || (inp.KeyD && isMovingLeft))
-                {
+                if ((inp.EffectiveKeyA && isMovingRight) || (inp.EffectiveKeyD && isMovingLeft))
                     tickLoss += 0.22f * (nominalAirAccel / 100.0f);
-                }
-
-                // 2. Key Overlap (holding A and D simultaneously):
                 if (isOverlap)
-                {
                     tickLoss += 0.18f;
-                }
-
-                // 3. Over-turning (> 40 deg excessive sweep):
                 if (_currentStrafeAccumAngle > 40.0f)
-                {
                     tickLoss += 0.08f;
-                }
-
-                // 4. Dead Air (mouse turning with no active key):
                 if (isDeadAir)
-                {
                     tickLoss += 0.03f;
-                }
 
-                _currentStrafeLoss += tickLoss * (frameDt * 128.0f);
+                _currentStrafeLoss += tickLoss * (safeDt * 128.0f);
             }
 
-            // Direction reversal state detection based on User Setting:
+            // Direction reversal state detection based on User Setting
             bool? dirNow = null;
             if (cfg.FreestyleTrigger == ReversalTriggerMode.ByMouseMovement)
             {
-                // Default: Triggers precisely when mouse movement changes sign/direction
                 if (deltaYaw > 0.030f || rawDeltaX > 0.5f) dirNow = true;        // Right
                 else if (deltaYaw < -0.030f || rawDeltaX < -0.5f) dirNow = false; // Left
                 else dirNow = _currentStrafeIsRight;
             }
             else // ByKeyPress
             {
-                // Triggers when user presses opposite key (A <-> D)
-                if (inp.KeyD && !inp.KeyA) dirNow = true;        // Right
-                else if (inp.KeyA && !inp.KeyD) dirNow = false; // Left
+                if (inp.EffectiveKeyD && !inp.EffectiveKeyA) dirNow = true;        // Right
+                else if (inp.EffectiveKeyA && !inp.EffectiveKeyD) dirNow = false; // Left
                 else dirNow = _currentStrafeIsRight;
             }
 
@@ -455,22 +517,24 @@ namespace LJTrainer.Modes
                 _currentStrafeLoss = 0.0f;
                 _lastOverlapTimer = 0.0f;
                 _lastDeadAirTimer = 0.0f;
+                _currentStrafeHadMovementKey = isKeyEngaged;
 
-                if (!runMetronome && cfg.SoundEnabled && inp.CursorLocked)
+                if (!runMetronome && cfg.SoundEnabled)
                 {
-                    AudioEngine.PlayMetronomeTick(cfg.SoundPresetIndex, dirNow.Value);
+                    bool isTapSide = isOneKey ? (dirNow.Value == (inp.OneKeyAnchorKey != 'D')) : dirNow.Value;
+                    AudioEngine.PlayMetronomeTick(cfg.SoundPresetIndex, dirNow.Value, isOneKey, isTapSide);
                 }
             }
             else if (_currentStrafeIsRight != null && dirNow != null && dirNow != _currentStrafeIsRight)
             {
-                // Play sound tick on reversal when metronome is not active
-                if (!runMetronome && cfg.SoundEnabled && inp.CursorLocked)
+                if (!runMetronome && cfg.SoundEnabled)
                 {
-                    AudioEngine.PlayMetronomeTick(cfg.SoundPresetIndex, dirNow.Value);
+                    bool isTapSide = isOneKey ? (dirNow.Value == (inp.OneKeyAnchorKey != 'D')) : dirNow.Value;
+                    AudioEngine.PlayMetronomeTick(cfg.SoundPresetIndex, dirNow.Value, isOneKey, isTapSide);
                     _metroPulseAnim = 1.0f;
                 }
 
-                // STRAFE COMPLETED ONLY IF MOVEMENT KEYS WERE ENGAGED (filters out wandering mouse without keys)!
+                // Strafe completed only if A/D keys were engaged during this strafe
                 bool validStrafeEngagement = _currentStrafeHadMovementKey && !_isIdleStandby && _currentStrafeAccumAngle >= 10.0f;
                 if (_currentStrafeTotalTicks >= 3 && validStrafeEngagement)
                 {
@@ -478,14 +542,14 @@ namespace LJTrainer.Modes
                     float durMs = _currentStrafeTimer * 1000.0f;
                     _freestyleAvgStrafeDurationMs += (durMs - _freestyleAvgStrafeDurationMs) * 0.30f;
                     float targetDurMs = cfg.TargetStrafeDurationMs;
-                    float syncPct = _currentStrafeTotalTicks > 0 ? (float)_currentStrafeSyncTicks / _currentStrafeTotalTicks * 100.0f : 0.0f;
-                    float badPct = _currentStrafeTotalTicks > 0 ? (float)_currentStrafeBadTicks / _currentStrafeTotalTicks * 100.0f : 0.0f;
+                    float syncPct = (float)_currentStrafeSyncTicks / _currentStrafeTotalTicks * 100.0f;
+                    float badPct = (float)_currentStrafeBadTicks / _currentStrafeTotalTicks * 100.0f;
                     float widthDeg = _currentStrafeAccumAngle;
 
                     bool isOptimalAngle = widthDeg >= 26.0f && widthDeg <= 42.0f;
-                    bool isOptimalPace = MathF.Abs(durMs - targetDurMs) <= 25.0f;
+                    bool isOptimalPace = !runMetronome || MathF.Abs(durMs - targetDurMs) <= 25.0f;
 
-                    if (isOptimalAngle && isOptimalPace && syncPct >= 75.0f && _lastOverlapTimer <= 5.0f)
+                    if (isOptimalAngle && isOptimalPace && syncPct >= 75.0f && (isOneKey || _lastOverlapTimer <= 5.0f))
                     {
                         _perfectStreak++;
                         if (_perfectStreak > _bestStreak) _bestStreak = _perfectStreak;
@@ -495,70 +559,75 @@ namespace LJTrainer.Modes
                         _perfectStreak = 0;
                     }
 
-                    // Reversal Diagnostic feedback
-                    if (_lastOverlapTimer > 8.0f)
+                    // Reversal diagnostic feedback
+                    bool isTapStrafe = isOneKey && (_currentStrafeIsRight == (inp.OneKeyAnchorKey != 'D'));
+                    if (isOneKey)
                     {
-                        _reversalFeedbackText = $"[OVERLAP: {_lastOverlapTimer:F0}ms SPEED DROP]";
-                        _reversalFeedbackCol = Theme.NeonRed;
-                    }
-                    else if (_lastDeadAirTimer > 18.0f)
-                    {
-                        _reversalFeedbackText = $"[DEAD AIR: {_lastDeadAirTimer:F0}ms DELAY]";
-                        _reversalFeedbackCol = Theme.NeonGold;
+                        if (_anchorLostAnim > 0.05f || !inp.OneKeyAnchorHeld)
+                        {
+                            _reversalFeedbackText = $"[ANCHOR LOST: HOLD {inp.OneKeyAnchorKey} STEADY]";
+                            _reversalFeedbackCol = Theme.NeonRed;
+                        }
+                        else if (_lastDeadAirTimer > 16.0f)
+                        {
+                            _reversalFeedbackText = isTapStrafe ? $"[PRESS LAG: +{_lastDeadAirTimer:F0}ms]" : $"[RELEASE LAG: +{_lastDeadAirTimer:F0}ms]";
+                            _reversalFeedbackCol = Theme.NeonGold;
+                        }
+                        else
+                        {
+                            _reversalFeedbackText = isTapStrafe ? "[CLEAN TAP PRESS]" : "[CLEAN TAP RELEASE]";
+                            _reversalFeedbackCol = Theme.NeonGreen;
+                        }
                     }
                     else
                     {
-                        _reversalFeedbackText = "[CLEAN REVERSAL SWITCH]";
-                        _reversalFeedbackCol = Theme.NeonGreen;
+                        if (_lastOverlapTimer > 8.0f)
+                        {
+                            _reversalFeedbackText = $"[OVERLAP: {_lastOverlapTimer:F0}ms SPEED DROP]";
+                            _reversalFeedbackCol = Theme.NeonRed;
+                        }
+                        else if (_lastDeadAirTimer > 18.0f)
+                        {
+                            _reversalFeedbackText = $"[DEAD AIR: {_lastDeadAirTimer:F0}ms DELAY]";
+                            _reversalFeedbackCol = Theme.NeonGold;
+                        }
+                        else
+                        {
+                            _reversalFeedbackText = "[CLEAN REVERSAL SWITCH]";
+                            _reversalFeedbackCol = Theme.NeonGreen;
+                        }
                     }
                     _reversalFeedbackAnim = 1.0f;
 
-                    // Trigger smooth screen edge glow gradient vignette on the completed side:
-                    if (_currentStrafeIsRight == false) // Left strafe completed
+                    // Trigger edge indicator on the completed side
+                    Color edgeCol = (isOptimalAngle && syncPct >= 75.0f && (isOneKey || _lastOverlapTimer <= 5.0f))
+                        ? Theme.NeonGreen
+                        : (widthDeg < 25.0f ? Theme.NeonCyan : Theme.NeonRed);
+                    if (_currentStrafeIsRight == false)
                     {
-                        if (isOptimalAngle && syncPct >= 75.0f && _lastOverlapTimer <= 5.0f)
-                            _leftEdgeGlowColor = Theme.NeonGreen;
-                        else if (widthDeg < 25.0f)
-                            _leftEdgeGlowColor = Theme.NeonCyan;
-                        else
-                            _leftEdgeGlowColor = Theme.NeonRed;
+                        _leftEdgeGlowColor = edgeCol;
                         _leftEdgeGlowAlpha = 1.0f;
-                    }
-                    else if (_currentStrafeIsRight == true) // Right strafe completed
-                    {
-                        if (isOptimalAngle && syncPct >= 75.0f && _lastOverlapTimer <= 5.0f)
-                            _rightEdgeGlowColor = Theme.NeonGreen;
-                        else if (widthDeg < 25.0f)
-                            _rightEdgeGlowColor = Theme.NeonCyan;
-                        else
-                            _rightEdgeGlowColor = Theme.NeonRed;
-                        _rightEdgeGlowAlpha = 1.0f;
-                    }
-
-                    // 3-Tier Biofeedback:
-                    // Clean / Perfect: Bright chime
-                    // Minor Desync / Slight inaccuracy: Same chime lowered by 3 semitones
-                    // Hard error / Bad collision: Low dull thud
-                    AudioEngine.BiofeedbackTier bioTier;
-                    if (syncPct >= 80.0f && _lastOverlapTimer <= 5.0f && isOptimalAngle)
-                    {
-                        bioTier = AudioEngine.BiofeedbackTier.Clean;
-                    }
-                    else if (syncPct >= 65.0f && _lastOverlapTimer <= 16.0f)
-                    {
-                        bioTier = AudioEngine.BiofeedbackTier.MinorDesync;
                     }
                     else
                     {
-                        bioTier = AudioEngine.BiofeedbackTier.HardError;
+                        _rightEdgeGlowColor = edgeCol;
+                        _rightEdgeGlowAlpha = 1.0f;
                     }
+
+                    // 3-Tier Biofeedback
+                    AudioEngine.BiofeedbackTier bioTier;
+                    if (syncPct >= 80.0f && (isOneKey || _lastOverlapTimer <= 5.0f) && isOptimalAngle)
+                        bioTier = AudioEngine.BiofeedbackTier.Clean;
+                    else if (syncPct >= 65.0f && (isOneKey || _lastOverlapTimer <= 16.0f))
+                        bioTier = AudioEngine.BiofeedbackTier.MinorDesync;
+                    else
+                        bioTier = AudioEngine.BiofeedbackTier.HardError;
 
                     if (cfg.AudioBiofeedback)
                     {
                         AudioEngine.PlayBiofeedback(bioTier);
                     }
 
-                    // Spawn spark particles at reversal point
                     SpawnReversalParticles(_ballPos, _reversalFeedbackCol);
 
                     _recentStrafes.Insert(0, new CompletedStrafeRecord
@@ -570,12 +639,15 @@ namespace LJTrainer.Modes
                         AngleWidthDeg = widthDeg,
                         SyncPct = syncPct,
                         BadAnglesPct = badPct,
-                        OverlapMs = _lastOverlapTimer,
+                        OverlapMs = isOneKey ? 0.0f : _lastOverlapTimer,
                         DeadAirMs = _lastDeadAirTimer,
                         EstGain = _currentStrafeGain,
                         EstLoss = _currentStrafeLoss,
                         IsOptimalAngle = isOptimalAngle,
-                        IsOptimalPace = isOptimalPace
+                        IsOptimalPace = isOptimalPace,
+                        IsOneKey = isOneKey,
+                        IsTapPhase = isTapStrafe,
+                        ReversalLagMs = _lastDeadAirTimer
                     });
 
                     if (_recentStrafes.Count > MaxStrafeHistory)
@@ -583,12 +655,11 @@ namespace LJTrainer.Modes
                         _recentStrafes.RemoveAt(_recentStrafes.Count - 1);
                     }
 
-                    // Persistent Deep Biomechanical Profiler
                     UserProfile.Instance.RecordStrafe(
                         _currentStrafeIsRight == true,
                         syncPct,
                         widthDeg,
-                        _lastOverlapTimer,
+                        isOneKey ? 0.0f : _lastOverlapTimer,
                         _lastDeadAirTimer,
                         badPct,
                         durMs,
@@ -596,7 +667,7 @@ namespace LJTrainer.Modes
                     );
                 }
 
-                // Reset for next strafe
+                // Reset for next strafe (including _currentStrafeHadMovementKey!)
                 _currentStrafeIsRight = dirNow;
                 _lastReversalBallX = _ballPos.X;
                 _currentStrafeTimer = 0.0f;
@@ -608,124 +679,221 @@ namespace LJTrainer.Modes
                 _currentStrafeLoss = 0.0f;
                 _lastOverlapTimer = 0.0f;
                 _lastDeadAirTimer = 0.0f;
+                _currentStrafeHadMovementKey = isKeyEngaged;
             }
 
-            _reversalFeedbackAnim = MathF.Max(0.0f, _reversalFeedbackAnim - frameDt * 0.8f);
-            _leftEdgeGlowAlpha = MathF.Max(0.0f, _leftEdgeGlowAlpha - frameDt * 1.5f);
-            _rightEdgeGlowAlpha = MathF.Max(0.0f, _rightEdgeGlowAlpha - frameDt * 1.5f);
-
             // Accumulate active strafe
-            _currentStrafeTimer += frameDt;
+            _currentStrafeTimer += safeDt;
             _currentStrafeAccumAngle += MathF.Abs(deltaYaw);
             _currentStrafeTotalTicks++;
             if (isSync) _currentStrafeSyncTicks++;
             if (isBadAngle) _currentStrafeBadTicks++;
 
             // Zen Mode Auto-fade
-            if (cfg.ZenModeAutoFade && inp.CursorLocked)
+            if (cfg.ZenModeAutoFade)
             {
-                float targetAlpha = hasActiveInput ? 0.18f : 1.0f;
-                _zenFadeAlpha += (targetAlpha - _zenFadeAlpha) * frameDt * 3.5f;
+                float targetAlpha = hasActiveInput ? 0.22f : 1.0f;
+                float zenRate = 1.0f - MathF.Exp(-4.0f * safeDt);
+                _zenFadeAlpha += (targetAlpha - _zenFadeAlpha) * zenRate;
             }
             else
             {
                 _zenFadeAlpha = 1.0f;
             }
 
-            // Intelligent Strafe Synchronization Coach Evaluation (5.0s comfortable reading hold time)
-            _coachUpdateTimer += frameDt;
-            if (_coachUpdateTimer >= 5.0f)
+            // Intelligent Strafe Synchronization Coach Evaluation
+            if (_lastCoachLang != cfg.Language)
+            {
+                _lastCoachLang = cfg.Language;
+                _coachUpdateTimer = 5.0f;
+                _coachAdviceCurrent = "";
+            }
+            _coachUpdateTimer += safeDt;
+            if (_coachUpdateTimer >= 4.5f || string.IsNullOrEmpty(_coachAdviceCurrent))
             {
                 _coachUpdateTimer = 0.0f;
                 string newAdvice;
                 Color newColor;
 
-                if (_recentStrafes.Count < 3)
+                if (isOneKey)
                 {
-                    newAdvice = "Выполните 3-5 стрейфов для калибровки и анализа вашей синхронизации...";
-                    newColor = Theme.TextMuted;
-                }
-                else
-                {
-                    var sample = _recentStrafes.Take(6).ToList();
-                    float sSync = sample.Average(s => s.SyncPct);
-                    float sOverlap = sample.Average(s => s.OverlapMs);
-                    float sDeadAir = sample.Average(s => s.DeadAirMs);
-                    float sAngle = sample.Average(s => s.AngleWidthDeg);
-                    float sBadAng = sample.Average(s => s.BadAnglesPct);
-
-                    if (sOverlap > 9.0f)
+                    if (_recentStrafes.Count < 3)
                     {
-                        newAdvice = $"Залипание клавиш (Overlap {sOverlap:F0}мс): отпускайте [A] ровно в момент нажатия [D], чтобы не гасить скорость!";
-                        newColor = Theme.NeonRed;
-                    }
-                    else if (sDeadAir > 18.0f)
-                    {
-                        newAdvice = $"Опоздание кнопок (Dead Air {sDeadAir:F0}мс): мышь уже летит, а кнопка запаздывает — жмите клавишу активнее на старте маха!";
-                        newColor = Theme.NeonGold;
-                    }
-                    else if (sSync < 68.0f)
-                    {
-                        newAdvice = $"Рассинхрон ({sSync:F0}%): поворот мыши не совпадает с направлением A/D — начинайте мах и кнопку строго одновременно!";
-                        newColor = Theme.NeonOrange;
-                    }
-                    else if (sAngle < 26.0f)
-                    {
-                        newAdvice = $"Короткий мах ({sAngle:F0}°): мышь не доходит до рамки 30°-35° — ведите руку шире для набора максимального Gain!";
-                        newColor = Theme.NeonCyan;
-                    }
-                    else if (sAngle > 40.0f)
-                    {
-                        newAdvice = $"Чрезмерный занос ({sAngle:F0}°): слишком широкий поворот срывает ускорение — разворачивайте мышь строго в рамку 30°-35°!";
-                        newColor = Theme.NeonOrange;
-                    }
-                    else if (sBadAng > 12.0f)
-                    {
-                        newAdvice = $"Резкие рывки ({sBadAng:F0}%): ведите мышь более плавно, без микро-дерганий руки для чистого ускорения.";
-                        newColor = Theme.NeonGold;
-                    }
-                    else if (sSync >= 84.0f && sOverlap <= 4.0f)
-                    {
-                        newAdvice = $"Идеальная синхронизация ({sSync:F0}%): чистый тайминг смены и стабильный угол 30°-35°. Держите этот ритм!";
-                        newColor = Theme.NeonGreen;
+                        newAdvice = Loc.T(
+                            $"One-Key calibration: hold [{inp.OneKeyAnchorKey}] continuously and tap [{inp.OneKeyTapKey}] on each reversal...",
+                            $"Калибровка One-Key: зажмите [{inp.OneKeyAnchorKey}] и ритмично тапайте [{inp.OneKeyTapKey}] на разворотах мыши...");
+                        newColor = Theme.HudMuted;
                     }
                     else
                     {
-                        newAdvice = $"Хороший темп ({sSync:F0}% синхры): старайтесь делать смену направления еще чище, без микропауз.";
-                        newColor = Theme.NeonCyan;
+                        float sSync = GetRecentAverage(s => s.SyncPct, 6);
+                        float sAngle = GetRecentAverage(s => s.AngleWidthDeg, 6);
+                        float pressSync = OneKeyPressSyncPct;
+                        float releaseSync = OneKeyReleaseSyncPct;
+                        float tapDuty = OneKeyTapDutyPct;
+
+                        if (_anchorLostAnim > 0.1f || !inp.OneKeyAnchorHeld)
+                        {
+                            newAdvice = Loc.T(
+                                $"Anchor lost: keep [{inp.OneKeyAnchorKey}] held continuously while tapping [{inp.OneKeyTapKey}].",
+                                $"Срыв базы: держите клавишу [{inp.OneKeyAnchorKey}] непрерывно зажатой, не отпуская при тапах.");
+                            newColor = Theme.HudRed;
+                        }
+                        else if (releaseSync < pressSync - 12.0f && releaseSync < 72.0f)
+                        {
+                            newAdvice = Loc.T(
+                                $"Late release (Release {releaseSync:F0}% vs Press {pressSync:F0}%): release [{inp.OneKeyTapKey}] earlier at the turn point.",
+                                $"Задержка отпускания (Release {releaseSync:F0}% vs Press {pressSync:F0}%): отпускайте [{inp.OneKeyTapKey}] раньше на развороте.");
+                            newColor = Theme.HudGold;
+                        }
+                        else if (pressSync < releaseSync - 12.0f && pressSync < 72.0f)
+                        {
+                            newAdvice = Loc.T(
+                                $"Late press (Press {pressSync:F0}% vs Release {releaseSync:F0}%): tap [{inp.OneKeyTapKey}] right at mouse reversal.",
+                                $"Задержка нажатия (Press {pressSync:F0}% vs Release {releaseSync:F0}%): жмите [{inp.OneKeyTapKey}] строго в точке разворота.");
+                            newColor = Theme.HudGold;
+                        }
+                        else if (tapDuty < 38.0f)
+                        {
+                            newAdvice = Loc.T(
+                                $"Short tap phase ({tapDuty:F0}%): hold [{inp.OneKeyTapKey}] slightly longer for 50/50 balance.",
+                                $"Короткий тап ({tapDuty:F0}% фазы): удерживайте [{inp.OneKeyTapKey}] чуть дольше для баланса 50/50.");
+                            newColor = Theme.HudGold;
+                        }
+                        else if (tapDuty > 62.0f)
+                        {
+                            newAdvice = Loc.T(
+                                $"Long tap phase ({tapDuty:F0}%): release [{inp.OneKeyTapKey}] sooner for symmetric balance.",
+                                $"Затянутый тап ({tapDuty:F0}% фазы): быстрее отпускайте [{inp.OneKeyTapKey}] для ровного баланса сторон.");
+                            newColor = Theme.HudGold;
+                        }
+                        else if (sSync < 68.0f)
+                        {
+                            newAdvice = Loc.T(
+                                $"Desync ({sSync:F0}%): mouse sweep does not match tap timing — align reversals with press/release.",
+                                $"Рассинхрон ({sSync:F0}%): поворот мыши не совпадает с фазой тапа — синхронизируйте мах с нажатием и отжатием.");
+                            newColor = Theme.HudRed;
+                        }
+                        else if (sAngle < 26.0f)
+                        {
+                            newAdvice = Loc.T(
+                                $"Short sweep ({sAngle:F0}°): widen mouse arcs into the 30-35° target zone for stronger gain.",
+                                $"Короткий мах ({sAngle:F0}°): ведите мышь шире в рамку 30-35° для лучшего набора скорости.");
+                            newColor = Theme.HudGold;
+                        }
+                        else if (pressSync >= 78.0f && releaseSync >= 72.0f && MathF.Abs(tapDuty - 50.0f) <= 9.0f)
+                        {
+                            newAdvice = Loc.T(
+                                $"Clean One-Key (Press {pressSync:F0}%, Release {releaseSync:F0}%, Balance {tapDuty:F0}%): crisp timing and symmetry.",
+                                $"Чистый One-Key (Press {pressSync:F0}%, Release {releaseSync:F0}%, баланс {tapDuty:F0}%): точный отклик и симметрия 50/50.");
+                            newColor = Theme.HudGreen;
+                        }
+                        else
+                        {
+                            newAdvice = Loc.T(
+                                $"Steady One-Key pace ({sSync:F0}% sync, {tapDuty:F0}% balance): lock release timing onto the turn point.",
+                                $"Хороший темп One-Key ({sSync:F0}% синхры, баланс {tapDuty:F0}%): точнее совмещайте отпускание с разворотом.");
+                            newColor = Theme.HudText;
+                        }
+                    }
+                }
+                else
+                {
+                    if (_recentStrafes.Count < 3)
+                    {
+                        newAdvice = Loc.T(
+                            "Perform 3-5 strafes (Space to start) to calibrate synchronization and timing analysis...",
+                            "Выполните 3-5 стрейфов (Пробел для старта) для калибровки и анализа синхронизации...");
+                        newColor = Theme.HudMuted;
+                    }
+                    else
+                    {
+                        float sSync = GetRecentAverage(s => s.SyncPct, 6);
+                        float sOverlap = GetRecentAverage(s => s.OverlapMs, 6);
+                        float sDeadAir = GetRecentAverage(s => s.DeadAirMs, 6);
+                        float sAngle = GetRecentAverage(s => s.AngleWidthDeg, 6);
+                        float sBadAng = GetRecentAverage(s => s.BadAnglesPct, 6);
+
+                        if (sOverlap > 9.0f)
+                        {
+                            newAdvice = Loc.T(
+                                $"Key overlap ({sOverlap:F0}ms): release [A] the exact instant you press [D] to avoid killing air speed.",
+                                $"Перекрытие клавиш (Overlap {sOverlap:F0}мс): отпускайте [A] ровно в момент нажатия [D], чтобы не терять скорость.");
+                            newColor = Theme.HudRed;
+                        }
+                        else if (sDeadAir > 18.0f)
+                        {
+                            newAdvice = Loc.T(
+                                $"Late key switch (Dead Air {sDeadAir:F0}ms): mouse reverses before key press — switch A/D earlier.",
+                                $"Задержка смены (Dead Air {sDeadAir:F0}мс): мышь уже пошла, а клавиша запаздывает — жмите раньше.");
+                            newColor = Theme.HudGold;
+                        }
+                        else if (sSync < 68.0f)
+                        {
+                            newAdvice = Loc.T(
+                                $"Desync ({sSync:F0}%): mouse direction mismatches A/D — flip mouse and key together.",
+                                $"Рассинхрон ({sSync:F0}%): поворот мыши не совпадает с A/D — начинайте мах и клавишу одновременно.");
+                            newColor = Theme.HudRed;
+                        }
+                        else if (sAngle < 26.0f)
+                        {
+                            newAdvice = Loc.T(
+                                $"Narrow sweep ({sAngle:F0}°): extend mouse arcs into the 30-35° zone for optimal gain.",
+                                $"Короткий мах ({sAngle:F0}°): ведите мышь шире в рамку 30-35° для оптимального набора скорости.");
+                            newColor = Theme.HudGold;
+                        }
+                        else if (sAngle > 40.0f)
+                        {
+                            newAdvice = Loc.T(
+                                $"Over-turning ({sAngle:F0}°): sweeping past 40° breaks air acceleration — tighten to 30-35°.",
+                                $"Перекрут ({sAngle:F0}°): поворот шире 40° срывает ускорение — разворачивайте мышь в 30-35°.");
+                            newColor = Theme.HudRed;
+                        }
+                        else if (sBadAng > 12.0f)
+                        {
+                            newAdvice = Loc.T(
+                                $"Jerky motion ({sBadAng:F0}% bad angles): smooth out hand reversals without sudden wrist flicks.",
+                                $"Резкие рывки ({sBadAng:F0}%): ведите мышь плавнее, без микро-дерганий кисти.");
+                            newColor = Theme.HudGold;
+                        }
+                        else if (sSync >= 84.0f && sOverlap <= 4.0f)
+                        {
+                            newAdvice = Loc.T(
+                                $"Clean sync ({sSync:F0}%): crisp key switches and steady 30-35° sweep. Maintain rhythm.",
+                                $"Чистая синхронизация ({sSync:F0}%): ровные переключения и стабильный угол 30-35°. Держите ритм.");
+                            newColor = Theme.HudGreen;
+                        }
+                        else
+                        {
+                            newAdvice = Loc.T(
+                                $"Solid cadence ({sSync:F0}% sync): tighten reversal transitions to eliminate micro-pauses.",
+                                $"Хороший темп ({sSync:F0}% синхры): делайте смену направления чище, без микропауз.");
+                            newColor = Theme.HudText;
+                        }
                     }
                 }
 
-                if (newAdvice != _coachAdviceTarget)
+                if (string.IsNullOrEmpty(_coachAdviceCurrent))
+                {
+                    _coachAdviceCurrent = newAdvice;
+                    _coachAdviceColor = newColor;
+                    _coachAdviceTarget = newAdvice;
+                    _coachAdviceTargetColor = newColor;
+                }
+                else if (newAdvice != _coachAdviceTarget)
                 {
                     _coachAdviceTarget = newAdvice;
                     _coachAdviceTargetColor = newColor;
                 }
             }
-
-            // Smooth advice text crossfade (never flickers)
-            if (!string.IsNullOrEmpty(_coachAdviceTarget) && _coachAdviceTarget != _coachAdviceCurrent)
-            {
-                _coachFadeAlpha = MathF.Max(0.0f, _coachFadeAlpha - frameDt * 2.0f);
-                if (_coachFadeAlpha <= 0.02f)
-                {
-                    _coachAdviceCurrent = _coachAdviceTarget;
-                    _coachAdviceColor = _coachAdviceTargetColor;
-                }
-            }
-            else
-            {
-                _coachFadeAlpha = MathF.Min(1.0f, _coachFadeAlpha + frameDt * 2.0f);
-            }
         }
 
         private void SpawnReversalParticles(Vector2 pos, Color col)
         {
-            var rand = new Random();
             for (int i = 0; i < 8; i++)
             {
-                float angle = (float)(rand.NextDouble() * Math.PI * 2.0);
-                float speed = (float)(rand.NextDouble() * 120.0 + 40.0);
+                float angle = (float)(Random.Shared.NextDouble() * Math.PI * 2.0);
+                float speed = (float)(Random.Shared.NextDouble() * 120.0 + 40.0);
                 _particles.Add(new ReversalParticle
                 {
                     Pos = pos,
@@ -736,148 +904,216 @@ namespace LJTrainer.Modes
             }
         }
 
-        private void UpdateFlightAttempt(float dt)
+        private static Color WithZenAlpha(Color c, float zenAlpha)
         {
-            var inp = InputManager.Instance;
-            var cfg = AppConfig.Instance;
-
-            if (!FlightActive && inp.KeyJumpPressed)
-            {
-                FlightActive = true;
-                FlightAirTime = 0.0f;
-                FlightSimSpeed = cfg.MaxPreSpeed;
-                FlightSimDistance = 0.0f;
-                FlightSamples.Clear();
-                AudioEngine.PlayTakeoff();
-            }
-
-            if (FlightActive)
-            {
-                FlightAirTime += dt;
-                FlightSimSpeed += _currentStrafeGain * 0.05f - _currentStrafeLoss * 0.08f;
-                FlightSimDistance += FlightSimSpeed * dt;
-
-                // End of jump (760ms or Duck pressed)
-                if (FlightAirTime >= cfg.StandardAirTimeSeconds || (FlightAirTime > 0.40f && inp.KeyDuck))
-                {
-                    FlightActive = false;
-                    AudioEngine.PlayLanding();
-
-                    // Calculate result distance
-                    float rawDist = 220.0f + (FlightSimSpeed - 250.0f) * 0.72f + (_recentStrafes.Count >= 6 ? 12.5f : 0.0f);
-                    float syncBonus = (_smoothedAvgSync - 70.0f) * 0.35f;
-                    FlightSimDistance = Math.Clamp(rawDist + syncBonus, 230.0f, 290.0f);
-
-                    FlightResultRating = FlightSimDistance switch
-                    {
-                        >= 285.0f => "WR TIER",
-                        >= 280.0f => "GODLIKE",
-                        >= 275.0f => "PERFECT",
-                        >= 270.0f => "IMPRESSIVE",
-                        >= 260.0f => "DECENT",
-                        _ => "NORMAL"
-                    };
-                }
-            }
+            return new Color(c.R, c.G, c.B, (byte)Math.Clamp((int)(c.A * zenAlpha), 0, 255));
         }
 
         public void Draw(int screenWidth, int screenHeight)
         {
             var cfg = AppConfig.Instance;
+            float scale = Math.Clamp(cfg.UiScale, 0.85f, 1.25f);
+            bool isOneKey = cfg.Technique == StrafeTechnique.OneKey;
 
-            // 1. Subtle Ambient Grid
-            DrawBackgroundGrid(screenWidth, screenHeight);
+            Theme.GetChromeMetrics(out _, out _, out int topChromeH, out int bottomBarH);
+            int pad = 12;
+            int areaX = pad;
+            int areaY = topChromeH + pad;
+            int areaW = Math.Max(400, screenWidth - pad * 2);
+            int areaH = Math.Max(320, screenHeight - topChromeH - bottomBarH - pad * 2);
 
-            // 2. Left & Right Ideal Angle Target Guide Corridors (30° - 35°)
-            DrawAngleTargetGuides(screenWidth, screenHeight);
+            int deckH = Math.Clamp((int)(134 * scale), 118, 168);
+            int capH = Math.Clamp((int)(78 * scale), 68, 92);
+            int balanceH = isOneKey ? 28 : 0;
+            int alertH = 20;
+            int gap = 10;
 
-            // 3. Smooth Screen Edge Glow Gradient Vignettes (Left & Right reversal quality)
-            DrawEdgeGlowVignettes(screenWidth, screenHeight);
+            int viewH = Math.Max(140, areaH - deckH - capH - balanceH - alertH - gap * 2);
+            int viewX = areaX;
+            int viewY = areaY;
+            int viewW = areaW;
 
-            // 4. Smoothness Trail Line behind follower ball
-            DrawSmoothnessTrail();
-
-            // 5. Reversal Spark Particles
-            DrawReversalParticles();
-
-            // 6. Dynamic Follower Ball
-            DrawFollowerBall();
-
-            // 7. Pause Banner if training is paused
-            if (!IsTrainingRunning)
+            // 1. Recessed Dark HUD Viewport (clipped cleanly so ball/trail never bleed onto VGUI chassis)
+            Theme.DrawVguiScreen(viewX, viewY, viewW, viewH, withGrid: true);
+            Theme.BeginClip(viewX + 2, viewY + 2, viewW - 4, viewH - 4);
             {
-                DrawPauseBanner(screenWidth, screenHeight);
+                string techTag = isOneKey
+                    ? Loc.T($"STRAFE LAB  |  1-KEY SOCD (ANCHOR: {InputManager.Instance.OneKeyAnchorKey})", $"ЛАБ СТРЕЙФОВ  |  1-KEY SOCD (БАЗА: {InputManager.Instance.OneKeyAnchorKey})")
+                    : Loc.T("STRAFE LAB  |  CLASSIC 2-KEY (A / D)", "ЛАБ СТРЕЙФОВ  |  КЛАССИКА 2-KEY (A / D)");
+                Theme.DrawText(techTag, viewX + 12, viewY + 8, 10, Theme.HudMuted);
+
+                string stTxt = IsTrainingRunning
+                    ? Loc.T("LIVE — MOVE MOUSE & STRAFE", "АКТИВЕН — ВОДИТЕ МЫШЬ И СТРЕЙФЬТЕ")
+                    : Loc.T("PAUSED — PRESS SPACE TO START", "ПАУЗА — НАЖМИТЕ ПРОБЕЛ ДЛЯ СТАРТА");
+                int stW = Theme.MeasureText(stTxt, 10);
+                Theme.DrawText(stTxt, viewX + viewW - 12 - stW, viewY + 8, 10, IsTrainingRunning ? Theme.HudGreen : Theme.HudGold);
+
+                int vcx = viewX + viewW / 2;
+                int vcy = viewY + viewH / 2 + 6;
+                Color axisCol = Theme.IsFlatOled ? new Color((byte)44, (byte)44, (byte)44, (byte)140) : new Color((byte)95, (byte)112, (byte)86, (byte)65);
+                Raylib.DrawLine(viewX + 16, vcy, viewX + viewW - 16, vcy, axisCol);
+                Raylib.DrawLine(vcx, viewY + 26, vcx, viewY + viewH - 12, axisCol);
+
+                DrawAngleTargetGuides(viewX, viewY, viewW, viewH, scale);
+                DrawEdgeGlowVignettes(viewX, viewY, viewW, viewH);
+                DrawSmoothnessTrail(viewY + 24, viewY + viewH - 12, vcy);
+                DrawReversalParticles();
+                DrawFollowerBall(viewY + 24, viewY + viewH - 12, vcy);
+            }
+            Theme.EndClip();
+
+            // 2. Reversal Diagnostic Alert Strip
+            int alertY = viewY + viewH + 2;
+            DrawReversalAlert(screenWidth, alertY);
+
+            // 3. Sunken 6-Column Telemetry Strip
+            int capY = alertY + alertH;
+            DrawTelemetryStrip(areaX, capY, areaW, capH, scale);
+
+            int nextY = capY + capH + gap;
+            if (isOneKey)
+            {
+                DrawOneKeyBalanceBar(areaX, nextY - 4, areaW, 24);
+                nextY += balanceH;
             }
 
-            // 8. Apple-Style Floating Capsule (Below Screen Center)
-            int capBottomY = DrawAppleGlassCapsule(screenWidth, screenHeight);
+            // 4. Bottom 3-Column VGUI2 Deck
+            int deckY = areaY + areaH - deckH;
+            if (deckY < nextY) deckY = nextY;
+            int actualDeckH = Math.Max(92, areaY + areaH - deckY);
 
-            // 9. Reversal Diagnostic Alert (Overlap / Dead Air alert)
-            DrawReversalAlert(screenWidth, capBottomY);
+            int showkeysW = Math.Clamp((int)(190 * scale), 166, 224);
+            int leftDeckW = Math.Clamp((int)(290 * scale), 240, Math.Max(240, (areaW - showkeysW - gap * 2) / 2));
+            int centerDeckX = areaX + leftDeckW + gap;
+            int rightDeckX = centerDeckX + showkeysW + gap;
+            int rightDeckW = Math.Max(180, areaX + areaW - rightDeckX);
 
-            // 10. SKZ / KZ Server Authentic WASD Showkeys HUD (Placed Lower Down)
-            DrawKZShowkeysHUD(screenWidth, capBottomY + 26);
+            DrawLeftControlBox(areaX, deckY, leftDeckW, actualDeckH, scale);
+            DrawShowkeysBox(centerDeckX, deckY, showkeysW, actualDeckH, scale);
+            DrawLiveCoachPanel(rightDeckX, deckY, rightDeckW, actualDeckH, scale);
 
-            // 11. Intelligent Live Sync Coach / Advisor Pill (At Bottom of Screen)
-            DrawLiveCoachPill(screenWidth, screenHeight);
-
-            // 12. Final Layer: Tooltip on top of all HUD layers & text (No background overlap)
-            if (_pendingTooltip.HasValue)
+            // 5. Tooltip on top of all layers
+            if (_pendingTooltip.HasValue && !Theme.InputBlocked)
             {
                 Theme.DrawTooltip(_pendingTooltip.Value.x, _pendingTooltip.Value.y, _pendingTooltip.Value.title, _pendingTooltip.Value.desc, _pendingTooltip.Value.bench);
-                _pendingTooltip = null;
             }
+            _pendingTooltip = null;
         }
 
-        private void DrawLiveCoachPill(int screenWidth, int screenHeight)
+        private void DrawLeftControlBox(int x, int y, int w, int h, float scale)
         {
             var cfg = AppConfig.Instance;
-            float scale = cfg.UiScale;
+            Theme.DrawVguiGroupBox(x, y, w, h, Loc.T("Session & Technique", "Техника и управление"));
 
-            int pillW = Math.Min((int)(960 * scale), screenWidth - 36);
-            int pillH = (int)(32 * scale);
-            int pillX = (screenWidth - pillW) / 2;
-            int pillY = screenHeight - (int)(30 * scale) - pillH;
+            int ix = x + 10;
+            int iw = w - 20;
+            int iy = y + 20;
+            int btnH = Math.Clamp((h - 46) / 3, 22, 28);
 
-            // Technical CLI prompt box
-            Theme.DrawTechnicalBox(pillX, pillY, pillW, pillH, null, Theme.Border);
-
-            byte alpha = (byte)Math.Clamp(255 * _coachFadeAlpha, 0, 255);
-            Color textCol = new((byte)_coachAdviceColor.R, (byte)_coachAdviceColor.G, (byte)_coachAdviceColor.B, alpha);
-            Color promptCol = new((byte)Theme.NeonCyan.R, (byte)Theme.NeonCyan.G, (byte)Theme.NeonCyan.B, alpha);
-
-            // Prompt prefix
-            string prompt = "> COACH //";
-            int promptW = Theme.MeasureText(prompt, 11);
-            Theme.DrawText(prompt, pillX + 12, pillY + (pillH - Theme.GetScaledFontSize(11)) / 2, 11, promptCol);
-
-            // Advice stream text
-            Theme.DrawText(_coachAdviceCurrent, pillX + 12 + promptW + 8, pillY + (pillH - Theme.GetScaledFontSize(11)) / 2, 11, textCol);
-        }
-
-        private void DrawBackgroundGrid(int screenWidth, int screenHeight)
-        {
-            int gridStep = 48;
-            int cx = screenWidth / 2;
-            int cy = screenHeight / 2;
-
-            // Subtle dot matrix grid (OpenCode / Amiga terminal style)
-            Color dotCol = new(35, 35, 35, 120);
-            for (int x = cx % gridStep; x < screenWidth; x += gridStep)
+            string[] techLabels = { Loc.T("Classic A/D", "Классика A/D"), "1-Key SOCD" };
+            int curTech = cfg.Technique == StrafeTechnique.OneKey ? 1 : 0;
+            int nextTech = Theme.DrawSegmentedControl(ix, iy, iw, btnH, techLabels, curTech, 10);
+            if (nextTech != curTech)
             {
-                for (int y = 46 + (cy % gridStep); y < screenHeight - 30; y += gridStep)
-                {
-                    Raylib.DrawRectangle(x, y, 1, 1, dotCol);
-                }
+                cfg.Technique = nextTech == 1 ? StrafeTechnique.OneKey : StrafeTechnique.Classic;
+                AppConfig.Save();
             }
+            iy += btnH + 6;
 
-            // Technical center axis crosshairs
-            Color axisCol = new(45, 45, 45, 140);
-            Raylib.DrawLine(cx - 20, cy, cx + 20, cy, axisCol);
-            Raylib.DrawLine(cx, cy - 20, cx, cy + 20, axisCol);
+            int halfW = (iw - 6) / 2;
+            string runLbl = IsTrainingRunning ? Loc.T("Pause [Space]", "Пауза [Space]") : Loc.T("Start [Space]", "Старт [Space]");
+            if (Theme.DrawButton(ix, iy, halfW, btnH, runLbl, IsTrainingRunning, 10))
+            {
+                IsTrainingRunning = !IsTrainingRunning;
+                InputManager.Instance.SetCursorLock(IsTrainingRunning);
+            }
+            if (Theme.DrawButton(ix + halfW + 6, iy, iw - halfW - 6, btnH, Loc.T("Reset [R]", "Сброс [R]"), false, 10))
+            {
+                Reset();
+            }
+            iy += btnH + 6;
+
+            string histLbl = Loc.T($"Strafe History ({_recentStrafes.Count})", $"История стрейфов ({_recentStrafes.Count})");
+            if (Theme.DrawButton(ix, iy, iw, btnH, histLbl, ShowHistoryModal, 10))
+            {
+                ShowHistoryModal = !ShowHistoryModal;
+            }
         }
 
-        private void DrawSmoothnessTrail()
+        private void DrawShowkeysBox(int x, int y, int w, int h, float scale)
+        {
+            var inp = InputManager.Instance;
+            var cfg = AppConfig.Instance;
+            bool isOneKey = cfg.Technique == StrafeTechnique.OneKey;
+
+            Theme.DrawVguiGroupBox(x, y, w, h, Loc.T("Showkeys", "Клавиши"));
+
+            int pad = 10;
+            int gap = 4;
+            int innerY = y + 18;
+            int innerH = Math.Max(68, h - 26);
+            int keyW = Math.Clamp((w - pad * 2 - gap * 2) / 3, 32, 48);
+            int keyH = Math.Clamp((innerH - gap * 2 - 20) / 2, 22, 32);
+            int auxH = Math.Clamp(innerH - keyH * 2 - gap * 2, 18, 24);
+            int totalW = keyW * 3 + gap * 2;
+            int startX = x + (w - totalW) / 2;
+
+            int row1Y = innerY;
+            int row2Y = row1Y + keyH + gap;
+            int row3Y = row2Y + keyH + gap;
+
+            DrawVguiShowKey(startX + keyW + gap, row1Y, keyW, keyH, "W", inp.KeyW, false, 11);
+
+            string aSub = isOneKey && inp.KeyA && inp.KeyD && inp.EffectiveKeyA ? "L" : "";
+            string dSub = isOneKey && inp.KeyA && inp.KeyD && inp.EffectiveKeyD ? "L" : "";
+            DrawVguiShowKey(startX, row2Y, keyW, keyH, "A", inp.KeyA, true, 11, aSub);
+            DrawVguiShowKey(startX + keyW + gap, row2Y, keyW, keyH, "S", inp.KeyS, false, 11);
+            DrawVguiShowKey(startX + (keyW + gap) * 2, row2Y, keyW, keyH, "D", inp.KeyD, true, 11, dSub);
+
+            int auxW = (totalW - gap) / 2;
+            DrawVguiShowKey(startX, row3Y, auxW, auxH, "DUCK", inp.KeyDuck, false, 8);
+            DrawVguiShowKey(startX + auxW + gap, row3Y, totalW - auxW - gap, auxH, "JUMP", inp.KeyJump, false, 8);
+        }
+
+        private static void DrawVguiShowKey(int x, int y, int w, int h, string label, bool pressed, bool isStrafeKey, int fontSize, string sub = "")
+        {
+            if (pressed)
+                Theme.DrawVguiInset(x, y, w, h, Theme.BgButtonActive);
+            else
+                Theme.DrawVguiOutset(x, y, w, h, Theme.BgDark);
+
+            Color col = pressed
+                ? (isStrafeKey ? Theme.NeonCyan : Theme.TextWhite)
+                : (isStrafeKey ? Theme.TextWhite : Theme.TextMuted);
+            string disp = string.IsNullOrEmpty(sub) ? label : $"{label}*";
+            int tw = Theme.MeasureText(disp, fontSize);
+            int th = Theme.GetScaledFontSize(fontSize);
+            int shift = pressed ? 1 : 0;
+            Theme.DrawText(disp, x + (w - tw) / 2 + shift, y + (h - th) / 2 + shift, fontSize, col);
+        }
+
+        private void DrawLiveCoachPanel(int x, int y, int w, int h, float scale)
+        {
+            Theme.DrawVguiGroupBox(x, y, w, h, Loc.T("Advisor Console", "Консоль советника"));
+
+            int bx = x + 10;
+            int by = y + 18;
+            int bw = Math.Max(40, w - 20);
+            int bh = Math.Max(40, h - 26);
+
+            Theme.DrawVguiInset(bx, by, bw, bh, Theme.BgHudScreen);
+
+            string advice = string.IsNullOrEmpty(_coachAdviceCurrent)
+                ? Loc.T("Perform 3-5 strafes (Space to start) to calibrate synchronization and timing analysis...", "Выполните 3-5 стрейфов (Пробел для старта) для калибровки и анализа синхронизации...")
+                : _coachAdviceCurrent;
+
+            Theme.BeginClip(bx + 6, by + 4, bw - 12, bh - 8);
+            Theme.DrawText("] kz_advisor", bx + 8, by + 6, 9, Theme.HudMuted);
+            Theme.DrawWrappedText(advice, bx + 8, by + 22, bw - 16, 10, 4, _coachAdviceColor);
+            Theme.EndClip();
+        }
+
+        private void DrawSmoothnessTrail(int minY, int maxY, int centerY)
         {
             if (_trail.Count < 2) return;
 
@@ -887,11 +1123,14 @@ namespace LJTrainer.Modes
                 var p1 = _trail[i + 1];
 
                 float progress = (float)i / _trail.Count;
-                float thickness = Math.Max(1.0f, 3.5f * (1.0f - progress));
+                float thickness = Math.Max(1.0f, 3.2f * (1.0f - progress));
                 byte alpha = (byte)Math.Clamp(235 * (1.0f - progress * 0.85f), 30, 245);
 
+                Vector2 v0 = new(p0.Pos.X, Math.Clamp(centerY + (p0.Pos.Y - Raylib.GetScreenHeight() * 0.34f), minY, maxY));
+                Vector2 v1 = new(p1.Pos.X, Math.Clamp(centerY + (p1.Pos.Y - Raylib.GetScreenHeight() * 0.34f), minY, maxY));
+
                 Color col = new(p0.Col.R, p0.Col.G, p0.Col.B, alpha);
-                Raylib.DrawLineEx(p0.Pos, p1.Pos, thickness, col);
+                Raylib.DrawLineEx(v0, v1, thickness, col);
             }
         }
 
@@ -904,50 +1143,58 @@ namespace LJTrainer.Modes
             }
         }
 
-        private void DrawFollowerBall()
+        private void DrawFollowerBall(int minY, int maxY, int centerY)
         {
             var inp = InputManager.Instance;
+            var cfg = AppConfig.Instance;
             bool hasMotion = MathF.Abs(inp.DeltaYawDegrees) > 0.01f;
-            Color ballCol = hasMotion ? (_trail.Count > 0 ? _trail[0].Col : Theme.NeonCyan) : Theme.TextDim;
+            Color ballCol = hasMotion ? (_trail.Count > 0 ? _trail[0].Col : Theme.HudGreen) : Theme.HudMuted;
 
             int bx = (int)_ballPos.X;
-            int by = (int)_ballPos.Y;
+            int by = (int)Math.Clamp(centerY + (_ballPos.Y - Raylib.GetScreenHeight() * 0.34f), minY, maxY);
 
-            // Metronome Pulse wireframe box
             if (_metroPulseAnim > 0.05f)
             {
                 int pSize = (int)(16 + _metroPulseAnim * 14.0f);
                 Raylib.DrawRectangleLines(bx - pSize / 2, by - pSize / 2, pSize, pSize, new Color(ballCol.R, ballCol.G, ballCol.B, (byte)(160 * _metroPulseAnim)));
             }
 
-            // Technical Wireframe Crosshair Target Reticle
             int rSize = 10;
-            Raylib.DrawRectangleLines(bx - rSize, by - rSize, rSize * 2, rSize * 2, new Color(ballCol.R, ballCol.G, ballCol.B, (byte)160));
+            Raylib.DrawRectangleLines(bx - rSize, by - rSize, rSize * 2, rSize * 2, new Color(ballCol.R, ballCol.G, ballCol.B, (byte)185));
             Raylib.DrawLine(bx - rSize - 4, by, bx + rSize + 4, by, ballCol);
             Raylib.DrawLine(bx, by - rSize - 4, bx, by + rSize + 4, ballCol);
-            Raylib.DrawRectangle(bx - 1, by - 1, 3, 3, Theme.TextWhite);
+            Raylib.DrawRectangle(bx - 1, by - 1, 3, 3, Theme.HudText);
 
-            // Active Key readout
-            string keyText = inp.KeyA ? "[A]" : (inp.KeyD ? "[D]" : "");
+            string keyText;
+            Color kCol;
+            if (cfg.Technique == StrafeTechnique.OneKey)
+            {
+                if (inp.EffectiveKeyA && inp.EffectiveKeyD) { keyText = "[A+D]"; kCol = Theme.HudGold; }
+                else if (inp.EffectiveKeyA) { keyText = inp.KeyD ? "[A SOCD]" : "[A]"; kCol = Theme.HudGreen; }
+                else if (inp.EffectiveKeyD) { keyText = inp.KeyA ? "[D SOCD]" : "[D]"; kCol = Theme.HudGreen; }
+                else { keyText = ""; kCol = Theme.HudMuted; }
+            }
+            else
+            {
+                keyText = inp.KeyA ? "[A]" : (inp.KeyD ? "[D]" : "");
+                kCol = inp.KeyA ? Theme.HudGreen : Theme.HudGold;
+            }
+
             if (!string.IsNullOrEmpty(keyText))
             {
-                Color kCol = inp.KeyA ? Theme.NeonCyan : Theme.NeonOrange;
-                Theme.DrawText(keyText, bx + 16, by - 8, 12, kCol);
+                Theme.DrawText(keyText, bx + 16, by - 7, 11, kCol);
             }
         }
 
-        private void DrawAngleTargetGuides(int screenWidth, int screenHeight)
+        private void DrawAngleTargetGuides(int viewX, int viewY, int viewW, int viewH, float scale)
         {
-            var cfg = AppConfig.Instance;
-            float scale = cfg.UiScale;
             float fovDegrees = 90.0f;
-            float pxPerDeg = (screenWidth * 0.95f) / fovDegrees;
+            float pxPerDeg = (viewW * 0.92f) / fovDegrees;
 
             float curAngle = _currentStrafeAccumAngle;
             bool isOptimal = curAngle >= 27.0f && curAngle <= 38.0f;
             bool isOver = curAngle > 39.0f;
 
-            // Dynamic Target Corridor (anchored relative to current strafe reversal point)
             if (_lastReversalBallX > 10.0f && _currentStrafeIsRight != null)
             {
                 float dirSign = _currentStrafeIsRight == true ? 1.0f : -1.0f;
@@ -957,179 +1204,177 @@ namespace LJTrainer.Modes
                 float maxX = MathF.Max(dyn30, dyn35);
                 int boxW = (int)MathF.Max(16.0f, maxX - minX);
 
-                int boxY = (int)(screenHeight * 0.24f);
-                int boxH = (int)(screenHeight * 0.28f);
+                int boxY = viewY + 34;
+                int boxH = Math.Max(40, viewH - 52);
 
-                Color dynCol = isOptimal ? Theme.NeonGreen : (isOver ? Theme.NeonRed : Theme.NeonGold);
+                Color dynCol = isOptimal ? Theme.HudGreen : (isOver ? Theme.HudRed : Theme.HudGold);
 
-                // Wireframe corridor with corner tick marks
+                Raylib.DrawRectangle((int)minX, boxY, boxW, boxH, new Color(dynCol.R, dynCol.G, dynCol.B, (byte)28));
                 Raylib.DrawRectangleLines((int)minX, boxY, boxW, boxH, dynCol);
-                Raylib.DrawLine((int)minX, boxY, (int)minX, boxY + boxH, dynCol);
-                Raylib.DrawLine((int)(minX + boxW), boxY, (int)(minX + boxW), boxY + boxH, dynCol);
 
-                // Vertical dashed center
-                int midX = (int)(minX + boxW / 2);
-                for (int y = boxY + 4; y < boxY + boxH - 4; y += 8)
-                {
-                    Raylib.DrawLine(midX, y, midX, y + 4, new Color(dynCol.R, dynCol.G, dynCol.B, (byte)100));
-                }
-
-                // Target label in monospace bracket format
-                string dynLabel = _currentStrafeIsRight == true ? "[ TARGET: 30-35 deg >> ]" : "[ << TARGET: 30-35 deg ]";
-                int dlw = Theme.MeasureText(dynLabel, 11);
-                Theme.DrawText(dynLabel, (int)(minX + boxW / 2 - dlw / 2), boxY - (int)(16 * scale), 11, dynCol);
+                string dynLabel = _currentStrafeIsRight == true ? "30-35° >>" : "<< 30-35°";
+                int dlw = Theme.MeasureText(dynLabel, 10);
+                int labelX = Math.Clamp((int)(minX + boxW / 2 - dlw / 2), viewX + 8, Math.Max(viewX + 8, viewX + viewW - dlw - 8));
+                Theme.DrawText(dynLabel, labelX, boxY - 14, 10, dynCol);
             }
         }
 
-        private void DrawEdgeGlowVignettes(int screenWidth, int screenHeight)
+        private void DrawEdgeGlowVignettes(int viewX, int viewY, int viewW, int viewH)
         {
-            // Subtle 1px technical edge indicator lines when turning
             if (_leftEdgeGlowAlpha > 0.05f)
             {
-                byte a = (byte)Math.Clamp(220 * _leftEdgeGlowAlpha, 0, 255);
-                Raylib.DrawRectangle(0, 0, 2, screenHeight, new Color(_leftEdgeGlowColor.R, _leftEdgeGlowColor.G, _leftEdgeGlowColor.B, a));
+                byte a = (byte)Math.Clamp(190 * _leftEdgeGlowAlpha, 0, 220);
+                Raylib.DrawRectangle(viewX + 2, viewY + 2, 4, viewH - 4, new Color(_leftEdgeGlowColor.R, _leftEdgeGlowColor.G, _leftEdgeGlowColor.B, a));
             }
-
             if (_rightEdgeGlowAlpha > 0.05f)
             {
-                byte a = (byte)Math.Clamp(220 * _rightEdgeGlowAlpha, 0, 255);
-                Raylib.DrawRectangle(screenWidth - 2, 0, 2, screenHeight, new Color(_rightEdgeGlowColor.R, _rightEdgeGlowColor.G, _rightEdgeGlowColor.B, a));
+                byte a = (byte)Math.Clamp(190 * _rightEdgeGlowAlpha, 0, 220);
+                Raylib.DrawRectangle(viewX + viewW - 6, viewY + 2, 4, viewH - 4, new Color(_rightEdgeGlowColor.R, _rightEdgeGlowColor.G, _rightEdgeGlowColor.B, a));
             }
         }
 
-        private void DrawPauseBanner(int screenWidth, int screenHeight)
+        private void DrawTelemetryStrip(int x, int y, int w, int h, float scale)
         {
-            int cx = screenWidth / 2;
-            int cy = (int)(screenHeight * 0.46f);
-            
-            float scale = AppConfig.Instance.UiScale;
-            int boxW = (int)(480 * scale);
-            int boxH = (int)(52 * scale);
-            int boxX = cx - boxW / 2;
+            var cfg = AppConfig.Instance;
+            var inp = InputManager.Instance;
+            bool isOneKey = cfg.Technique == StrafeTechnique.OneKey;
 
-            float timeAnim = (float)Raylib.GetTime();
-            float pulse = MathF.Sin(timeAnim * 5f) * 0.5f + 0.5f;
-
-            // Deep dark backdrop panel with subtle glowing outline
-            Theme.DrawTechnicalBox(boxX, cy, boxW, boxH, "STATUS: STANDBY", Theme.Border, Theme.BgDark, true);
-
-            // Left pulsating beacon indicator
-            int beaconX = boxX + 20;
-            int beaconY = cy + boxH / 2;
-            Raylib.DrawCircle(beaconX, beaconY, 6f + pulse * 2f, new Color(Theme.NeonOrange.R, Theme.NeonOrange.G, Theme.NeonOrange.B, (byte)(40 + pulse * 60)));
-            Raylib.DrawCircle(beaconX, beaconY, 4.5f, Theme.NeonOrange);
-            Raylib.DrawCircle(beaconX, beaconY, 2f, Theme.TextWhite);
-
-            // "PAUSE // ДВИЖЕНИЕ ОСТАНОВЛЕНО"
-            Theme.DrawDisplayText("PAUSE", beaconX + 16, cy + 12, 13, Theme.TextWhite);
-            Theme.DrawText("ДВИЖЕНИЕ ОСТАНОВЛЕНО", beaconX + 16, cy + 30, 8, Theme.TextDim);
-
-            // Right tactical action button: [ ПРОДОЛЖИТЬ: SPACE ]
-            int actW = (int)(160 * scale);
-            int actH = (int)(28 * scale);
-            int actX = boxX + boxW - actW - 14;
-            int actY = cy + (boxH - actH) / 2;
-
-            Raylib.DrawRectangle(actX, actY, actW, actH, new Color((byte)255, (byte)215, (byte)0, (byte)(25 + pulse * 25)));
-            Raylib.DrawRectangleLines(actX, actY, actW, actH, Theme.NeonGold);
-            Raylib.DrawRectangle(actX, actY, 3, actH, Theme.NeonGold);
-
-            string actLabel = "[SPACE] ПРОДОЛЖИТЬ";
-            int actTextW = Theme.MeasureText(actLabel, 9);
-            Theme.DrawText(actLabel, actX + (actW - actTextW) / 2, actY + (actH - Theme.GetScaledFontSize(9)) / 2, 9, Theme.NeonGold);
-        }
-
-        private int DrawAppleGlassCapsule(int screenWidth, int screenHeight)
-        {
-            var cfg   = AppConfig.Instance;
-            float scale = cfg.UiScale;
-            int capW  = Math.Min((int)(960 * scale), screenWidth - 36);
-            int capH  = (int)(80 * scale);
-            int capX  = (screenWidth - capW) / 2;
-            int capY  = (int)(screenHeight * 0.60f);
-
-            // Obsidian Technical Telemetry Box with pure dark background (matching console style)
-            Theme.DrawTechnicalBox(capX, capY, capW, capH, "REALTIME TELEMETRY", Theme.Border, Theme.BgDark, true);
+            Theme.DrawVguiInset(x, y, w, h, Theme.BgDeepWell);
 
             int colCount = 6;
-            int colW     = capW / colCount;
+            int colW = w / colCount;
 
-            float overallAvgAngle = _recentStrafes.Count > 0 ? _recentStrafes.Average(s => s.AngleWidthDeg) : _currentStrafeAccumAngle;
-            float overallBadAng   = _recentStrafes.Count > 0 ? _recentStrafes.Average(s => s.BadAnglesPct)  : 0.0f;
-            float avgGain         = _recentStrafes.Count > 0 ? _recentStrafes.Average(s => s.EstGain)        : _currentStrafeGain;
-            float avgLoss         = _recentStrafes.Count > 0 ? _recentStrafes.Average(s => s.EstLoss)        : _currentStrafeLoss;
+            float overallAvgAngle = _recentStrafes.Count > 0 ? GetRecentAverage(s => s.AngleWidthDeg) : _currentStrafeAccumAngle;
+            float overallBadAng   = _recentStrafes.Count > 0 ? GetRecentAverage(s => s.BadAnglesPct)  : 0.0f;
+            float avgGain         = _recentStrafes.Count > 0 ? GetRecentAverage(s => s.EstGain)       : _currentStrafeGain;
+            float avgLoss         = _recentStrafes.Count > 0 ? GetRecentAverage(s => s.EstLoss)       : _currentStrafeLoss;
 
             Vector2 mouse = Raylib.GetMousePosition();
-            bool isFree   = !InputManager.Instance.CursorLocked;
+            bool canTooltip = !InputManager.Instance.CursorLocked && !Theme.InputBlocked && cfg.ShowTooltips;
 
-            // Col 1: SYNC %
-            Color syncCol = _smoothedAvgSync >= 80 ? Theme.NeonGreen : (_smoothedAvgSync >= 65 ? Theme.NeonGold : Theme.NeonOrange);
-            DrawCapsuleColumn(capX, capY, colW, capH, "AVG SYNC", $"{_smoothedAvgSync:F1}%", $"LIVE {_liveRollingSyncPct:F0}%", syncCol, scale);
-            if (isFree && cfg.ShowTooltips && mouse.X >= capX && mouse.X < capX + colW && mouse.Y >= capY && mouse.Y <= capY + capH)
-                _pendingTooltip = ((int)mouse.X, (int)mouse.Y, "AVERAGE SYNCHRONIZATION", "Percentage of air ticks where mouse turning matches the active A/D key.", "> 85% is Godlike");
+            if (isOneKey)
+            {
+                float pressSync = OneKeyPressSyncPct;
+                Color pressCol = pressSync >= 80 ? Theme.NeonGreen : (pressSync >= 68 ? Theme.NeonGold : Theme.NeonOrange);
+                DrawTelemetryCol(0, x, y, colW, h, Loc.T("PRESS SYNC", "СИНХРА НАЖАТИЯ"), $"{pressSync:F1}%", $"TAP [{inp.OneKeyTapKey}]", pressCol);
+                if (canTooltip && mouse.X >= x && mouse.X < x + colW && mouse.Y >= y && mouse.Y <= y + h)
+                    _pendingTooltip = ((int)mouse.X, (int)mouse.Y, Loc.T("ONE-KEY PRESS SYNC", "СИНХРОНИЗАЦИЯ НАЖАТИЯ"),
+                        Loc.T("Accuracy of pressing the tap key when reversing mouse into tap direction.", "Точность нажатия тап-клавиши в момент разворота мыши."), "> 80%");
 
-            // Col 2: AVG ANGLE
-            Color angCol = (overallAvgAngle >= 26 && overallAvgAngle <= 40) ? Theme.NeonGreen : Theme.NeonCyan;
-            DrawCapsuleColumn(capX + colW, capY, colW, capH, "AVG ANGLE", $"{overallAvgAngle:F1}°", "TARGET 30-35°", angCol, scale);
-            if (isFree && cfg.ShowTooltips && mouse.X >= capX + colW && mouse.X < capX + colW * 2 && mouse.Y >= capY && mouse.Y <= capY + capH)
-                _pendingTooltip = ((int)mouse.X, (int)mouse.Y, "STRAFE SWEEP ANGLE", "Average mouse turn width in degrees. Ideal LJ angle is 30-35 deg.", "30-35 deg sweet spot");
+                float releaseSync = OneKeyReleaseSyncPct;
+                Color relCol = releaseSync >= 78 ? Theme.NeonGreen : (releaseSync >= 65 ? Theme.NeonGold : Theme.NeonOrange);
+                DrawTelemetryCol(1, x + colW, y, colW, h, Loc.T("RELEASE SYNC", "СИНХРА ОТЖАТИЯ"), $"{releaseSync:F1}%", Loc.T("RELEASE TO BASE", "ВОЗВРАТ В БАЗУ"), relCol);
+                if (canTooltip && mouse.X >= x + colW && mouse.X < x + colW * 2 && mouse.Y >= y && mouse.Y <= y + h)
+                    _pendingTooltip = ((int)mouse.X, (int)mouse.Y, Loc.T("ONE-KEY RELEASE SYNC", "СИНХРОНИЗАЦИЯ ОТЖАТИЯ"),
+                        Loc.T("Accuracy of releasing the tap key when reversing back to anchor direction.", "Точность отпускания тапа при возврате в базовую сторону."), "> 78%");
 
-            // Col 3: BAD ANGLES
-            Color badCol = overallBadAng <= 5.0f ? Theme.NeonGreen : (overallBadAng <= 15.0f ? Theme.NeonGold : Theme.NeonRed);
-            DrawCapsuleColumn(capX + colW * 2, capY, colW, capH, "BAD ANGLES", $"{overallBadAng:F1}%", "JERKS/LOSS", badCol, scale);
-            if (isFree && cfg.ShowTooltips && mouse.X >= capX + colW * 2 && mouse.X < capX + colW * 3 && mouse.Y >= capY && mouse.Y <= capY + capH)
-                _pendingTooltip = ((int)mouse.X, (int)mouse.Y, "BAD ANGLES", "Percentage of ticks with jerk/overshoot > 40 deg. Kills air acceleration.", "< 3.0% target");
+                float anchorDuty = OneKeyAnchorDutyPct;
+                float tapDuty = OneKeyTapDutyPct;
+                Color dutyCol = MathF.Abs(tapDuty - 50.0f) <= 7.0f ? Theme.NeonGreen : Theme.NeonGold;
+                DrawTelemetryCol(2, x + colW * 2, y, colW, h, Loc.T("PHASE BALANCE", "БАЛАНС ФАЗ"), $"{anchorDuty:F0}/{tapDuty:F0}%", Loc.T("TARGET 50/50", "ЦЕЛЬ 50/50"), dutyCol);
+                if (canTooltip && mouse.X >= x + colW * 2 && mouse.X < x + colW * 3 && mouse.Y >= y && mouse.Y <= y + h)
+                    _pendingTooltip = ((int)mouse.X, (int)mouse.Y, Loc.T("PHASE BALANCE", "БАЛАНС СТОРОН"),
+                        Loc.T("Time split between anchor key and tap key. 50/50 gives a straight path.", "Соотношение времени базы и тапа. 50/50 дает ровную траекторию."), "48-52%");
+            }
+            else
+            {
+                Color syncCol = _smoothedAvgSync >= 80 ? Theme.NeonGreen : (_smoothedAvgSync >= 65 ? Theme.NeonGold : Theme.NeonOrange);
+                DrawTelemetryCol(0, x, y, colW, h, Loc.T("AVG SYNC", "СРЕДНЯЯ СИНХРА"), $"{_smoothedAvgSync:F1}%", $"LIVE {_liveRollingSyncPct:F0}%", syncCol);
+                if (canTooltip && mouse.X >= x && mouse.X < x + colW && mouse.Y >= y && mouse.Y <= y + h)
+                    _pendingTooltip = ((int)mouse.X, (int)mouse.Y, Loc.T("AVERAGE SYNCHRONIZATION", "СРЕДНЯЯ СИНХРОНИЗАЦИЯ"),
+                        Loc.T("Percentage of ticks where mouse turn direction matches held A/D key.", "Доля тиков, когда поворот мыши совпадает с зажатой клавишей A/D."), "> 85%");
 
-            // Col 4: GAIN / LOSS
-            DrawCapsuleColumn(capX + colW * 3, capY, colW, capH, "GAIN / LOSS", $"+{avgGain:F1}/-{avgLoss:F2}", "EST U/S", Theme.NeonBlue, scale);
-            if (isFree && cfg.ShowTooltips && mouse.X >= capX + colW * 3 && mouse.X < capX + colW * 4 && mouse.Y >= capY && mouse.Y <= capY + capH)
-                _pendingTooltip = ((int)mouse.X, (int)mouse.Y, "SPEED GAIN & LOSS", "Air acceleration speed gained vs speed lost per strafe in units/sec.", "+12 to +16 u/s per strafe");
+                Color angCol = (overallAvgAngle >= 26 && overallAvgAngle <= 40) ? Theme.NeonGreen : Theme.NeonCyan;
+                DrawTelemetryCol(1, x + colW, y, colW, h, Loc.T("AVG ANGLE", "СРЕДНИЙ УГОЛ"), $"{overallAvgAngle:F1}°", Loc.T("TARGET 30-35°", "ЦЕЛЬ 30-35°"), angCol);
+                if (canTooltip && mouse.X >= x + colW && mouse.X < x + colW * 2 && mouse.Y >= y && mouse.Y <= y + h)
+                    _pendingTooltip = ((int)mouse.X, (int)mouse.Y, Loc.T("STRAFE SWEEP ANGLE", "УГОЛ ПОВОРОТА СТРЕЙФА"),
+                        Loc.T("Average mouse turn width per strafe in degrees.", "Средняя ширина разворота мыши за один стрейф в градусах."), "30-35°");
 
-            // Col 5: CADENCE or CS2 ESTIMATOR
+                Color badCol = overallBadAng <= 5.0f ? Theme.NeonGreen : (overallBadAng <= 15.0f ? Theme.NeonGold : Theme.NeonRed);
+                DrawTelemetryCol(2, x + colW * 2, y, colW, h, Loc.T("BAD ANGLES", "ПЛОХИЕ УГЛЫ"), $"{overallBadAng:F1}%", Loc.T("JERKS / LOSS", "РЫВКИ / ПОТЕРИ"), badCol);
+                if (canTooltip && mouse.X >= x + colW * 2 && mouse.X < x + colW * 3 && mouse.Y >= y && mouse.Y <= y + h)
+                    _pendingTooltip = ((int)mouse.X, (int)mouse.Y, Loc.T("BAD ANGLES", "ПЛОХИЕ УГЛЫ"),
+                        Loc.T("Share of ticks with sudden jerks, counter-strafe, or overlap.", "Процент тиков с резкими рывками, контр-стрейфом или перекрытием."), "< 3.0%");
+            }
+
+            DrawTelemetryCol(3, x + colW * 3, y, colW, h, Loc.T("GAIN / LOSS", "НАБОР / ПОТЕРЯ"), $"+{avgGain:F1}/-{avgLoss:F2}", "U/S", Theme.NeonBlue);
+            if (canTooltip && mouse.X >= x + colW * 3 && mouse.X < x + colW * 4 && mouse.Y >= y && mouse.Y <= y + h)
+                _pendingTooltip = ((int)mouse.X, (int)mouse.Y, Loc.T("SPEED GAIN & LOSS", "НАБОР И ПОТЕРЯ СКОРОСТИ"),
+                    Loc.T("Estimated air speed gained vs lost per strafe (units/sec).", "Расчетный прирост и потеря скорости за один стрейф (u/s)."), "+10..+16 u/s");
+
             if (cfg.MetronomeEnabled)
             {
-                DrawCapsuleColumn(capX + colW * 4, capY, colW, capH, "METRONOME", $"{cfg.TargetStrafeDurationMs:F0}ms", $"{cfg.CalculatedMetronomeBpm} BPM", Theme.NeonGold, scale);
-                if (isFree && cfg.ShowTooltips && mouse.X >= capX + colW * 4 && mouse.X < capX + colW * 5 && mouse.Y >= capY && mouse.Y <= capY + capH)
-                    _pendingTooltip = ((int)mouse.X, (int)mouse.Y, "CADENCE & RHYTHM", "Target strafe tempo and metronome BPM.", "8 strafes: 95ms (630 BPM)");
+                DrawTelemetryCol(4, x + colW * 4, y, colW, h, Loc.T("METRONOME", "МЕТРОНОМ"), $"{cfg.TargetStrafeDurationMs:F0}ms", $"{cfg.CalculatedMetronomeBpm} BPM", Theme.NeonGold);
             }
             else
             {
                 float curDur = _recentStrafes.Count > 0
-                    ? (float)_recentStrafes.Take(3).Average(s => s.DurationMs)
+                    ? GetRecentAverage(s => s.DurationMs, 3)
                     : (_freestyleAvgStrafeDurationMs > 20.0f ? _freestyleAvgStrafeDurationMs : 95.0f);
                 float estStrafes = AppConfig.EstimateStrafesInJump(curDur);
                 int liveBpm = (int)(60000.0f / Math.Max(20.0f, curDur));
-                DrawCapsuleColumn(capX + colW * 4, capY, colW, capH, "CS2 EQUIV", $"~{estStrafes:F1}", $"{curDur:F0}ms / {liveBpm}BPM", Theme.NeonGold, scale);
-                if (isFree && cfg.ShowTooltips && mouse.X >= capX + colW * 4 && mouse.X < capX + colW * 5 && mouse.Y >= capY && mouse.Y <= capY + capH)
-                    _pendingTooltip = ((int)mouse.X, (int)mouse.Y, "CS2 STRAFE ESTIMATOR", "How many strafes you can fit in 1 CS2 jump (~800ms).", "PRO CS2: 8-10 strafes");
+                DrawTelemetryCol(4, x + colW * 4, y, colW, h, Loc.T("CS2 EQUIV", "ЭКВИВАЛЕНТ CS2"), $"~{estStrafes:F1}", $"{curDur:F0}ms / {liveBpm}BPM", Theme.NeonGold);
             }
 
-            // Col 6: STRAFES / STREAK
-            string streakStr = _perfectStreak > 1 ? $"STREAK {_perfectStreak}" : "COMPLETED";
-            Color streakCol  = _perfectStreak >= 5 ? Theme.NeonGold : Theme.TextWhite;
-            DrawCapsuleColumn(capX + colW * 5, capY, colW, capH, "TOTAL STRAFES", $"#{_totalStrafesCompleted}", streakStr, streakCol, scale);
-
-            return capY + capH;
+            string streakStr = _perfectStreak > 1
+                ? Loc.T($"STREAK {_perfectStreak} (BEST {_bestStreak})", $"СЕРИЯ {_perfectStreak} (ЛУЧШ {_bestStreak})")
+                : Loc.T("COMPLETED", "ВЫПОЛНЕНО");
+            Color streakCol = _perfectStreak >= 5 ? Theme.NeonGold : Theme.TextWhite;
+            DrawTelemetryCol(5, x + colW * 5, y, w - colW * 5, h, Loc.T("STRAFES", "СТРЕЙФОВ"), $"#{_totalStrafesCompleted}", streakStr, streakCol);
         }
 
-        private void DrawCapsuleColumn(int x, int y, int w, int h, string label, string mainVal, string subVal, Color valColor, float scale)
+        private static void DrawTelemetryCol(int colIndex, int x, int y, int w, int h, string label, string mainVal, string subVal, Color valColor)
         {
-            // Clean 1px vertical column divider
-            Raylib.DrawLine(x, y + 6, x, y + h - 6, Theme.Border);
+            if (colIndex > 0)
+                Raylib.DrawLine(x, y + 6, x, y + h - 6, Theme.Border);
 
             int cx = x + w / 2;
+            int maxInnerW = Math.Max(20, w - 10);
 
-            // Monospace label
-            int lw = Theme.MeasureText(label, 10);
-            Theme.DrawText(label, cx - lw / 2, y + (int)(8 * scale), 10, Theme.TextDim);
+            string truncLabel = Theme.TruncateText(label, maxInnerW, 9);
+            int lw = Theme.MeasureText(truncLabel, 9);
+            Theme.DrawText(truncLabel, cx - lw / 2, y + 6, 9, Theme.TextMuted);
 
-            // Bold display main value (with anti-aliasing)
-            int mw = Theme.MeasureDisplayText(mainVal, 22);
-            Theme.DrawDisplayText(mainVal, cx - mw / 2, y + (int)(24 * scale), 22, valColor);
+            int mainFont = 19;
+            int mw = Theme.MeasureDisplayText(mainVal, mainFont);
+            if (mw > maxInnerW) { mainFont = 16; mw = Theme.MeasureDisplayText(mainVal, mainFont); }
+            if (mw > maxInnerW) { mainFont = 13; mw = Theme.MeasureDisplayText(mainVal, mainFont); }
+            int mainY = y + (h - Theme.GetScaledFontSize(mainFont)) / 2 + 1;
+            Theme.DrawDisplayText(mainVal, cx - mw / 2, mainY, mainFont, valColor);
 
-            // Monospace sub value
-            int sw = Theme.MeasureText(subVal, 9);
-            Theme.DrawText(subVal, cx - sw / 2, y + (int)(54 * scale), 9, Theme.TextDim);
+            string truncSub = Theme.TruncateText(subVal, maxInnerW, 8);
+            int sw = Theme.MeasureText(truncSub, 8);
+            Theme.DrawText(truncSub, cx - sw / 2, y + h - Theme.GetScaledFontSize(8) - 5, 8, Theme.TextDim);
+        }
+
+        private void DrawOneKeyBalanceBar(int x, int y, int w, int h)
+        {
+            var inp = InputManager.Instance;
+            Theme.DrawVguiInset(x, y, w, h, Theme.BgDeepWell);
+
+            float anchorPct = OneKeyAnchorDutyPct;
+            float tapPct = OneKeyTapDutyPct;
+            int midX = x + w / 2;
+            Raylib.DrawLine(midX, y + 2, midX, y + h - 2, Theme.NeonGold);
+
+            float dev = tapPct - 50.0f;
+            int fillW = (int)((MathF.Abs(dev) / 50.0f) * Math.Max(10, w / 2 - 40));
+            Color fillCol = MathF.Abs(dev) <= 6.0f ? Theme.NeonGreen : (MathF.Abs(dev) <= 14.0f ? Theme.NeonGold : Theme.NeonRed);
+
+            if (dev > 0)
+                Raylib.DrawRectangle(midX, y + 3, fillW, h - 6, new Color(fillCol.R, fillCol.G, fillCol.B, (byte)110));
+            else if (dev < 0)
+                Raylib.DrawRectangle(midX - fillW, y + 3, fillW, h - 6, new Color(fillCol.R, fillCol.G, fillCol.B, (byte)110));
+
+            int textY = y + (h - Theme.GetScaledFontSize(9)) / 2;
+            Theme.DrawText($"{inp.OneKeyAnchorKey}: {anchorPct:F0}%", x + 10, textY, 9, Theme.NeonCyan);
+            string rightLabel = $"{inp.OneKeyTapKey}: {tapPct:F0}%";
+            Theme.DrawText(rightLabel, x + w - Theme.MeasureText(rightLabel, 9) - 10, textY, 9, Theme.NeonOrange);
+
+            string statusText = MathF.Abs(dev) <= 6.0f
+                ? Loc.T("50/50 BALANCED", "БАЛАНС 50/50")
+                : (dev > 0 ? Loc.T($"TAP +{dev:F0}%", $"ТАП +{dev:F0}%") : Loc.T($"BASE {-dev:F0}%", $"БАЗА {-dev:F0}%"));
+            Theme.DrawText(statusText, midX - Theme.MeasureText(statusText, 9) / 2, textY, 9, fillCol);
         }
 
         private void DrawReversalAlert(int screenWidth, int topY)
@@ -1137,82 +1382,22 @@ namespace LJTrainer.Modes
             if (_reversalFeedbackAnim <= 0.01f || string.IsNullOrEmpty(_reversalFeedbackText)) return;
 
             int cx = screenWidth / 2;
-            int rtw = Theme.MeasureText(_reversalFeedbackText, 12);
+            int rtw = Theme.MeasureText(_reversalFeedbackText, 10);
             byte alpha = (byte)Math.Clamp(255 * _reversalFeedbackAnim, 0, 255);
-            Color alertCol = new((byte)_reversalFeedbackCol.R, (byte)_reversalFeedbackCol.G, (byte)_reversalFeedbackCol.B, alpha);
-
-            Theme.DrawText(_reversalFeedbackText, cx - rtw / 2, topY + 8, 12, alertCol);
-        }
-
-        private void DrawKZShowkeysHUD(int screenWidth, int topY)
-        {
-            var inp = InputManager.Instance;
-            int cx = screenWidth / 2;
-
-            int keyW = 44;
-            int keyH = 38;
-            int gap = 4;
-
-            int row1Y = topY + 4;
-            int row2Y = topY + 4 + keyH + gap;
-            int row3Y = row2Y + keyH + gap;
-
-            // Top Row: [W]
-            DrawKZKey(cx - keyW / 2, row1Y, keyW, keyH, "W", inp.KeyW, _keyAnimW, false);
-
-            // Middle Row: [A] [S] [D]
-            int row2StartX = cx - (keyW * 3 + gap * 2) / 2;
-            DrawKZKey(row2StartX, row2Y, keyW, keyH, "A", inp.KeyA, _keyAnimA, true);
-            DrawKZKey(row2StartX + keyW + gap, row2Y, keyW, keyH, "S", inp.KeyS, _keyAnimS, false);
-            DrawKZKey(row2StartX + (keyW + gap) * 2, row2Y, keyW, keyH, "D", inp.KeyD, _keyAnimD, true);
-
-            // Bottom Row: [DUCK] [JUMP]
-            int auxW = (keyW * 3 + gap * 2 - gap) / 2;
-            int auxH = 24;
-            DrawKZKey(row2StartX, row3Y, auxW, auxH, "DUCK", inp.KeyDuck, _keyAnimDuck, false, 10);
-            DrawKZKey(row2StartX + auxW + gap, row3Y, auxW, auxH, "JUMP", inp.KeyJump, _keyAnimJump, false, 10);
-        }
-
-        private void DrawKZKey(int x, int y, int w, int h, string label, bool isPressed, float animVal, bool isStrafeKey, int fontSize = 14)
-        {
-            int grow = (int)(animVal * 3.0f);
-            int kx   = x - grow / 2;
-            int ky   = y - grow / 2;
-            int kw   = w + grow;
-            int kh   = h + grow;
-
-            if (animVal > 0.05f)
-            {
-                byte aByte = (byte)Math.Clamp(255 * animVal, 0, 255);
-                Color fillCol = isStrafeKey ? new Color((byte)28, (byte)28, (byte)28, aByte) : new Color((byte)20, (byte)20, (byte)20, aByte);
-                Color borderCol = isStrafeKey ? Theme.NeonCyan : Theme.BorderHighlight;
-
-                Raylib.DrawRectangle(kx, ky, kw, kh, fillCol);
-                Raylib.DrawRectangleLines(kx, ky, kw, kh, borderCol);
-
-                Color lCol = isStrafeKey ? Theme.NeonCyan : Theme.TextWhite;
-                int tw = Theme.MeasureText(label, fontSize);
-                Theme.DrawText(label, kx + (kw - tw) / 2, ky + (kh - Theme.GetScaledFontSize(fontSize)) / 2, fontSize, lCol);
-            }
-            else
-            {
-                Raylib.DrawRectangle(x, y, w, h, Theme.BgDark);
-                Raylib.DrawRectangleLines(x, y, w, h, Theme.Border);
-
-                Color textCol = isStrafeKey ? Theme.TextMuted : Theme.TextDim;
-                int tw = Theme.MeasureText(label, fontSize);
-                Theme.DrawText(label, x + (w - tw) / 2, y + (h - Theme.GetScaledFontSize(fontSize)) / 2, fontSize, textCol);
-            }
+            Color alertCol = new(_reversalFeedbackCol.R, _reversalFeedbackCol.G, _reversalFeedbackCol.B, alpha);
+            Theme.DrawText(_reversalFeedbackText, cx - rtw / 2, topY + 2, 10, alertCol);
         }
 
         public void DrawHistoryModal(int screenWidth, int screenHeight)
         {
-            int modalW = Math.Min(1100, screenWidth - 40);
-            int modalH = Math.Min(580, screenHeight - 80);
+            float scale = Math.Clamp(AppConfig.Instance.UiScale, 0.85f, 1.25f);
+            int modalW = Math.Min((int)(1080 * scale), screenWidth - 36);
+            int modalH = Math.Min((int)(560 * scale), screenHeight - 64);
             int modalX = (screenWidth - modalW) / 2;
             int modalY = (screenHeight - modalH) / 2;
 
-            Raylib.DrawRectangle(0, 0, screenWidth, screenHeight, new Color(0, 0, 0, 220));
+            Raylib.DrawRectangle(0, 0, screenWidth, screenHeight, new Color((byte)0, (byte)0, (byte)0, (byte)160));
+            Theme.DrawBackdropBlur(modalX, modalY, modalW, modalH, 4);
 
             Vector2 mouse = Raylib.GetMousePosition();
             if (Raylib.IsMouseButtonPressed(MouseButton.Left))
@@ -1224,77 +1409,129 @@ namespace LJTrainer.Modes
                 }
             }
 
-            Theme.DrawTechnicalBox(modalX, modalY, modalW, modalH, $"STRAFE TELEMETRY HISTORY // TOTAL: {_totalStrafesCompleted}", Theme.Border, Theme.BgDark);
+            Theme.DrawVguiOutset(modalX, modalY, modalW, modalH, Theme.BgDark);
+            int headH = (int)(32 * scale);
+            Raylib.DrawRectangle(modalX + 1, modalY + 1, modalW - 2, headH, Theme.BgPanelHeader);
+            Raylib.DrawLine(modalX + 1, modalY + headH, modalX + modalW - 2, modalY + headH, Theme.BevelDark);
 
-            if (Theme.DrawButton(modalX + modalW - 90, modalY + 8, 80, 24, "[CLOSE]", false, 11))
+            string title = Loc.T($"Strafe Telemetry History ({_totalStrafesCompleted} total)", $"История стрейфов (всего: {_totalStrafesCompleted})");
+            Theme.DrawText(title, modalX + 12, modalY + (headH - Theme.GetScaledFontSize(11)) / 2, 11, Theme.NeonCyan);
+
+            int closeW = (int)(76 * scale);
+            int closeH = (int)(22 * scale);
+            if (Theme.DrawButton(modalX + modalW - closeW - 8, modalY + (headH - closeH) / 2, closeW, closeH, Loc.T("Close", "Закрыть"), false, 10))
             {
                 ShowHistoryModal = false;
+                return;
             }
 
-            int tableY = modalY + 44;
-            int tableW = modalW - 32;
-            int rowH = 22;
+            int tableX = modalX + 12;
+            int tableY = modalY + headH + 10;
+            int tableW = modalW - 24;
+            int rowH = (int)(22 * scale);
 
-            Raylib.DrawRectangle(modalX + 16, tableY, tableW, rowH, Theme.BgPanel);
-            Raylib.DrawRectangleLines(modalX + 16, tableY, tableW, rowH, Theme.Border);
+            string[] heads = Loc.IsRu
+                ? new[] { "#", "КЛАВ.", "ДЛИТ.", "ЦЕЛЬ", "СДВИГ", "УГОЛ", "СИНХРА", "OVER", "DEAD", "GAIN", "LOSS", "ОЦЕНКА" }
+                : new[] { "#", "KEY", "DUR", "TARGET", "OFFSET", "SWEEP", "SYNC", "OVER", "DEAD", "GAIN", "LOSS", "RATING" };
+            float[] pcts = { 0.045f, 0.085f, 0.080f, 0.080f, 0.085f, 0.085f, 0.075f, 0.075f, 0.075f, 0.070f, 0.070f, 0.175f };
+            int[] colX = new int[heads.Length];
+            int[] colW = new int[heads.Length];
+            int cxAccum = tableX;
+            for (int c = 0; c < heads.Length; c++)
+            {
+                colX[c] = cxAccum;
+                colW[c] = (c == heads.Length - 1) ? (tableX + tableW - cxAccum) : (int)(tableW * pcts[c]);
+                cxAccum += colW[c];
+            }
 
-            string[] heads = { "#", "KEY", "DURATION", "TARGET", "OFFSET", "SWEEP", "SYNC %", "OVERLAP", "DEAD AIR", "GAIN", "LOSS", "RATING" };
-            int[] cols = { 40, 50, 100, 95, 100, 100, 85, 90, 90, 75, 75, 150 };
-
-            int tx = modalX + 22;
+            int headTextY = tableY + (rowH - Theme.GetScaledFontSize(9)) / 2;
             for (int h = 0; h < heads.Length; h++)
             {
-                Theme.DrawText(heads[h], tx, tableY + 4, 10, Theme.TextMuted);
-                tx += cols[h];
+                Theme.DrawVguiOutset(colX[h], tableY, colW[h], rowH, Theme.BgDark);
+                Theme.DrawText(Theme.TruncateText(heads[h], colW[h] - 8, 9), colX[h] + 5, headTextY, 9, Theme.TextWhite);
             }
 
-            tableY += 24;
-            int maxRows = Math.Min(_recentStrafes.Count, (modalH - 85) / rowH);
+            int listY = tableY + rowH + 1;
+            int listH = Math.Max(40, modalY + modalH - listY - 12);
+            Theme.DrawVguiInset(tableX, listY, tableW, listH, Theme.BgDeepWell);
 
-            for (int i = 0; i < maxRows; i++)
+            int stepH = rowH;
+            float totalContentH = _recentStrafes.Count * stepH;
+            float maxScroll = MathF.Max(0f, totalContentH - (listH - 4));
+
+            float wheel = Raylib.GetMouseWheelMove();
+            if (MathF.Abs(wheel) > 0.01f && mouse.X >= tableX && mouse.X <= tableX + tableW && mouse.Y >= listY && mouse.Y <= listY + listH)
             {
-                var s = _recentStrafes[i];
-                Color rowBg = (i % 2 == 0) ? Theme.BgPanel : Theme.BgDark;
-                Raylib.DrawRectangle(modalX + 16, tableY, tableW, rowH, rowBg);
-
-                tx = modalX + 22;
-                Theme.DrawText($"#{s.Index}", tx, tableY + 3, 10, Theme.TextWhite); tx += cols[0];
-                Theme.DrawText(s.Key, tx, tableY + 3, 10, s.Key == "D" ? Theme.NeonOrange : Theme.NeonCyan); tx += cols[1];
-                Theme.DrawText($"{s.DurationMs:F1}ms", tx, tableY + 3, 10, Theme.TextWhite); tx += cols[2];
-                Theme.DrawText($"{s.TargetDurationMs:F1}ms", tx, tableY + 3, 10, Theme.TextMuted); tx += cols[3];
-
-                float paceErr = s.DurationMs - s.TargetDurationMs;
-                Color paceCol = MathF.Abs(paceErr) <= 25.0f ? Theme.NeonGreen : (paceErr > 0 ? Theme.NeonRed : Theme.NeonGold);
-                Theme.DrawText($"{paceErr:+0.0;-0.0;0.0}ms", tx, tableY + 3, 10, paceCol); tx += cols[4];
-
-                Color angCol = s.IsOptimalAngle ? Theme.NeonGreen : (s.AngleWidthDeg < 26 ? Theme.NeonCyan : Theme.NeonOrange);
-                Theme.DrawText($"{s.AngleWidthDeg:F1}deg", tx, tableY + 3, 10, angCol); tx += cols[5];
-
-                Color syncCol = s.SyncPct >= 80.0f ? Theme.NeonGreen : (s.SyncPct >= 65.0f ? Theme.NeonGold : Theme.NeonRed);
-                Theme.DrawText($"{s.SyncPct:F1}%", tx, tableY + 3, 10, syncCol); tx += cols[6];
-
-                Color overCol = s.OverlapMs <= 5.0f ? Theme.NeonGreen : Theme.NeonRed;
-                Theme.DrawText($"{s.OverlapMs:F0}ms", tx, tableY + 3, 10, overCol); tx += cols[7];
-
-                Color deadCol = s.DeadAirMs <= 15.0f ? Theme.NeonGreen : Theme.NeonGold;
-                Theme.DrawText($"{s.DeadAirMs:F0}ms", tx, tableY + 3, 10, deadCol); tx += cols[8];
-
-                Theme.DrawText($"+{s.EstGain:F1}", tx, tableY + 3, 10, Theme.NeonBlue); tx += cols[9];
-                Theme.DrawText($"-{s.EstLoss:F2}", tx, tableY + 3, 10, Theme.NeonOrange); tx += cols[10];
-
-                string rating = (s.IsOptimalPace && s.IsOptimalAngle && s.SyncPct >= 75.0f && s.OverlapMs <= 5.0f)
-                    ? "[PERFECT]"
-                    : (s.IsOptimalPace ? "[GOOD PACE]" : (s.IsOptimalAngle ? "[GOOD ANGLE]" : "[ADJUST]"));
-                Color ratingCol = rating.Contains("PERFECT") ? Theme.NeonGreen : (rating.Contains("GOOD") ? Theme.NeonCyan : Theme.NeonOrange);
-                Theme.DrawText(rating, tx, tableY + 3, 10, ratingCol);
-
-                tableY += rowH + 1;
+                _historyScrollY = Math.Clamp(_historyScrollY - wheel * 36.0f, 0f, maxScroll);
             }
+            _historyScrollY = Math.Clamp(_historyScrollY, 0f, maxScroll);
+
+            Theme.BeginClip(tableX + 2, listY + 2, tableW - 4, listH - 4);
 
             if (_recentStrafes.Count == 0)
             {
-                string emptyMsg = "Начните водить мышь со стрейфами A/D для записи аналитики...";
-                Theme.DrawText(emptyMsg, modalX + 25, tableY + 15, 12, Theme.TextDim);
+                string emptyMsg = Loc.T("Press Space and perform A/D strafes to log telemetry...", "Нажмите Пробел и выполните стрейфы A/D для записи истории...");
+                Theme.DrawText(emptyMsg, tableX + 12, listY + 14, 10, Theme.TextDim);
+            }
+            else
+            {
+                for (int i = 0; i < _recentStrafes.Count; i++)
+                {
+                    int ry = listY + 2 + i * stepH - (int)_historyScrollY;
+                    if (ry + rowH < listY || ry > listY + listH) continue;
+
+                    var s = _recentStrafes[i];
+                    if (i % 2 == 1)
+                        Raylib.DrawRectangle(tableX + 2, ry, tableW - 4, rowH, Theme.BgRecessed);
+
+                    int ty = ry + (rowH - Theme.GetScaledFontSize(9)) / 2;
+                    string keyLabel = s.IsOneKey ? (s.IsTapPhase ? $"{s.Key} [T]" : $"{s.Key} [B]") : s.Key;
+                    float paceErr = s.DurationMs - s.TargetDurationMs;
+                    Color paceCol = MathF.Abs(paceErr) <= 25.0f ? Theme.NeonGreen : (paceErr > 0 ? Theme.NeonRed : Theme.NeonGold);
+                    Color angCol = s.IsOptimalAngle ? Theme.NeonGreen : (s.AngleWidthDeg < 26 ? Theme.NeonCyan : Theme.NeonOrange);
+                    Color syncCol = s.SyncPct >= 80.0f ? Theme.NeonGreen : (s.SyncPct >= 65.0f ? Theme.NeonGold : Theme.NeonRed);
+                    Color overCol = (s.IsOneKey || s.OverlapMs <= 5.0f) ? Theme.NeonGreen : Theme.NeonRed;
+                    Color deadCol = s.DeadAirMs <= 15.0f ? Theme.NeonGreen : Theme.NeonGold;
+
+                    string rating;
+                    bool isPerf = false, isGood = false;
+                    if (s.IsOneKey)
+                    {
+                        isPerf = s.IsOptimalPace && s.IsOptimalAngle && s.SyncPct >= 75.0f && s.ReversalLagMs <= 16.0f;
+                        isGood = !isPerf && s.SyncPct >= 70.0f;
+                        rating = isPerf ? Loc.T("PERFECT 1K", "ИДЕАЛ 1K") : (isGood ? Loc.T("GOOD 1K", "ХОРОШО 1K") : Loc.T("ADJUST", "ПОПРАВИТЬ"));
+                    }
+                    else
+                    {
+                        isPerf = s.IsOptimalPace && s.IsOptimalAngle && s.SyncPct >= 75.0f && s.OverlapMs <= 5.0f;
+                        isGood = !isPerf && (s.IsOptimalPace || s.IsOptimalAngle);
+                        rating = isPerf ? Loc.T("PERFECT", "ИДЕАЛ") : (s.IsOptimalPace ? Loc.T("GOOD PACE", "РОВНЫЙ ТЕМП") : (s.IsOptimalAngle ? Loc.T("GOOD ANGLE", "РОВНЫЙ УГОЛ") : Loc.T("ADJUST", "ПОПРАВИТЬ")));
+                    }
+                    Color ratingCol = isPerf ? Theme.NeonGreen : (isGood ? Theme.NeonCyan : Theme.NeonOrange);
+
+                    Theme.DrawText($"#{s.Index}", colX[0] + 5, ty, 9, Theme.TextWhite);
+                    Theme.DrawText(Theme.TruncateText(keyLabel, colW[1] - 6, 9), colX[1] + 5, ty, 9, s.Key == "D" ? Theme.NeonOrange : Theme.NeonCyan);
+                    Theme.DrawText($"{s.DurationMs:F0}ms", colX[2] + 5, ty, 9, Theme.TextWhite);
+                    Theme.DrawText($"{s.TargetDurationMs:F0}ms", colX[3] + 5, ty, 9, Theme.TextMuted);
+                    Theme.DrawText($"{paceErr:+0.0;-0.0;0.0}ms", colX[4] + 5, ty, 9, paceCol);
+                    Theme.DrawText($"{s.AngleWidthDeg:F1}°", colX[5] + 5, ty, 9, angCol);
+                    Theme.DrawText($"{s.SyncPct:F1}%", colX[6] + 5, ty, 9, syncCol);
+                    Theme.DrawText(s.IsOneKey ? "0ms" : $"{s.OverlapMs:F0}ms", colX[7] + 5, ty, 9, overCol);
+                    Theme.DrawText($"{s.DeadAirMs:F0}ms", colX[8] + 5, ty, 9, deadCol);
+                    Theme.DrawText($"+{s.EstGain:F1}", colX[9] + 5, ty, 9, Theme.NeonBlue);
+                    Theme.DrawText($"-{s.EstLoss:F2}", colX[10] + 5, ty, 9, Theme.NeonOrange);
+                    Theme.DrawText(Theme.TruncateText(rating, colW[11] - 8, 9), colX[11] + 5, ty, 9, ratingCol);
+                }
+            }
+
+            Theme.EndClip();
+
+            if (maxScroll > 1f)
+            {
+                int sbX = tableX + tableW - 6;
+                float thumbH = Math.Clamp((listH - 6) * ((listH - 6) / totalContentH), 24f, listH - 6);
+                float thumbY = listY + 3 + (_historyScrollY / maxScroll) * (listH - 6 - thumbH);
+                Theme.DrawVguiOutset(sbX, (int)thumbY, 5, (int)thumbH, Theme.BgDark);
             }
         }
     }

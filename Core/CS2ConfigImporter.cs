@@ -17,8 +17,134 @@ namespace LJTrainer.Core
         public string Message { get; set; } = "";
     }
 
+    public class CS2ProfileOption
+    {
+        public string AccountName { get; set; } = "";
+        public string AccountId { get; set; } = "";
+        public float Sensitivity { get; set; } = 1.0f;
+        public float YawFactor { get; set; } = 0.022f;
+        public string SourceFile { get; set; } = "";
+        public DateTime LastModified { get; set; }
+    }
+
     public static class CS2ConfigImporter
     {
+        private static readonly HashSet<string> IgnoredDefaultConfigs = new(StringComparer.OrdinalIgnoreCase)
+        {
+            "config_default.cfg", "default.cfg", "controller.cfg", "controller_base.cfg",
+            "steam_controller.cfg", "listenserver.cfg", "server.cfg", "valve.rc", "skill.cfg", "skill1.cfg"
+        };
+
+        private static HashSet<string> GetSteamRoots()
+        {
+            var steamRoots = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            if (OperatingSystem.IsWindows())
+            {
+                try
+                {
+                    using var key = Registry.CurrentUser.OpenSubKey(@"Software\Valve\Steam");
+                    if (key?.GetValue("SteamPath") is string regPath && !string.IsNullOrEmpty(regPath))
+                        steamRoots.Add(regPath.Replace('/', '\\'));
+                }
+                catch { }
+
+                try
+                {
+                    using var key = Registry.LocalMachine.OpenSubKey(@"Software\WOW6432Node\Valve\Steam");
+                    if (key?.GetValue("InstallPath") is string regPath && !string.IsNullOrEmpty(regPath))
+                        steamRoots.Add(regPath.Replace('/', '\\'));
+                }
+                catch { }
+            }
+
+            try
+            {
+                foreach (var drive in DriveInfo.GetDrives())
+                {
+                    if (!drive.IsReady) continue;
+                    string d = drive.RootDirectory.FullName.TrimEnd('\\');
+                    string[] candidates =
+                    {
+                        $@"{d}\Program Files (x86)\Steam",
+                        $@"{d}\Program Files\Steam",
+                        $@"{d}\Steam",
+                        $@"{d}\SteamLibrary",
+                        $@"{d}\Games\Steam"
+                    };
+                    foreach (var c in candidates)
+                    {
+                        if (Directory.Exists(c)) steamRoots.Add(c);
+                    }
+                }
+            }
+            catch { }
+
+            return steamRoots;
+        }
+
+        private static List<(string steamId64, string personaName, string accountName, bool isMostRecent)> ParseLoginUsersVdf(string content)
+        {
+            var list = new List<(string, string, string, bool)>();
+            // Line-based brace-balanced parser so PersonaNames containing '}' never break user blocks
+            var lines = content.Split('\n');
+            string? curSid = null;
+            int depth = 0;
+            string persona = "";
+            string accName = "";
+            bool mostRecent = false;
+
+            foreach (var raw in lines)
+            {
+                string line = raw.Trim();
+                if (string.IsNullOrEmpty(line) || line.StartsWith("//")) continue;
+
+                if (curSid == null)
+                {
+                    var sidMatch = Regex.Match(line, @"^""(765611\d{11,14})""");
+                    if (sidMatch.Success)
+                    {
+                        curSid = sidMatch.Groups[1].Value;
+                        persona = "";
+                        accName = "";
+                        mostRecent = false;
+                        depth = 0;
+                        if (line.Contains('{')) depth++;
+                    }
+                    continue;
+                }
+
+                if (line == "{") { depth++; continue; }
+                if (line == "}")
+                {
+                    depth--;
+                    if (depth <= 0)
+                    {
+                        list.Add((curSid, persona, accName, mostRecent));
+                        curSid = null;
+                    }
+                    continue;
+                }
+
+                var kv = Regex.Match(line, @"^""([^""]+)""\s+""(.*)""$");
+                if (kv.Success)
+                {
+                    string k = kv.Groups[1].Value;
+                    string v = kv.Groups[2].Value;
+                    if (k.Equals("PersonaName", StringComparison.OrdinalIgnoreCase)) persona = v;
+                    else if (k.Equals("AccountName", StringComparison.OrdinalIgnoreCase)) accName = v;
+                    else if ((k.Equals("MostRecent", StringComparison.OrdinalIgnoreCase) ||
+                              k.Equals("AllowAutoLogin", StringComparison.OrdinalIgnoreCase) ||
+                              k.Equals("AutoLogin", StringComparison.OrdinalIgnoreCase)) && v == "1")
+                    {
+                        mostRecent = true;
+                    }
+                }
+            }
+
+            return list;
+        }
+
         public static CS2ConfigImportResult TryAutoImport()
         {
             var candidatePaths = FindPotentialCS2ConfigFiles();
@@ -38,96 +164,230 @@ namespace LJTrainer.Core
             return new CS2ConfigImportResult
             {
                 Success = false,
-                Message = "Конфиг CS2 не найден автоматически. Укажите путь к cs2_user_convars.vcfg или autoexec.cfg вручную."
+                Message = Loc.T("CS2 config not found automatically. Select the file path manually.", "Конфиг CS2 не найден автоматически. Укажите путь к файлу вручную.")
             };
         }
 
-        public static List<string> FindPotentialCS2ConfigFiles()
+        public static List<CS2ProfileOption> GetDetectedProfiles()
         {
-            var list = new List<string>();
-            var steamRoots = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var results = new List<CS2ProfileOption>();
+            var candidatePaths = FindPotentialCS2ConfigFiles();
+            var seenAccounts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-            // 1. Check Windows Registry for Steam Path
-            if (OperatingSystem.IsWindows())
+            var idToNick = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var steamRoots = GetSteamRoots();
+            foreach (var root in steamRoots)
+            {
+                string loginPath = Path.Combine(root, "config", "loginusers.vdf");
+                if (File.Exists(loginPath))
+                {
+                    try
+                    {
+                        string content = File.ReadAllText(loginPath, System.Text.Encoding.UTF8);
+                        foreach (var (steamId64Str, persona, accName, _) in ParseLoginUsersVdf(content))
+                        {
+                            if (long.TryParse(steamId64Str, out long steamId64))
+                            {
+                                long accountId = steamId64 - 76561197960265728L;
+                                string nick = !string.IsNullOrWhiteSpace(persona) ? SanitizeNick(persona) : accName;
+                                if (!string.IsNullOrEmpty(nick))
+                                    idToNick[accountId.ToString()] = nick;
+                            }
+                        }
+                    }
+                    catch { }
+                }
+            }
+
+            foreach (var path in candidatePaths)
             {
                 try
                 {
-                    using var key = Registry.CurrentUser.OpenSubKey(@"Software\Valve\Steam");
-                    if (key?.GetValue("SteamPath") is string regPath && !string.IsNullOrEmpty(regPath))
+                    var parsed = ParseConfigFile(path);
+                    if (parsed.Success)
                     {
-                        steamRoots.Add(regPath.Replace('/', '\\'));
+                        string uId;
+                        var uMatch = Regex.Match(path, @"userdata[\\/]([0-9]+)[\\/]", RegexOptions.IgnoreCase);
+                        if (uMatch.Success) uId = uMatch.Groups[1].Value;
+                        else uId = Path.GetFileName(path);
+
+                        if (!seenAccounts.Contains(uId))
+                        {
+                            seenAccounts.Add(uId);
+                            string friendlyName = idToNick.TryGetValue(uId, out var fName) ? fName : uId;
+                            results.Add(new CS2ProfileOption
+                            {
+                                AccountId = uId,
+                                AccountName = friendlyName,
+                                Sensitivity = parsed.Sensitivity,
+                                YawFactor = parsed.YawFactor,
+                                SourceFile = path,
+                                LastModified = File.GetLastWriteTime(path)
+                            });
+                        }
                     }
                 }
                 catch { }
             }
 
-            // 2. Common Steam Drives & Directories
-            string[] standardDrives = { "C", "D", "E", "F", "G" };
-            foreach (var d in standardDrives)
+            return results.OrderByDescending(r => r.LastModified).ToList();
+        }
+
+        public static List<string> FindPotentialCS2ConfigFiles()
+        {
+            var highPriority = new List<string>();
+            var mediumPriority = new List<string>();
+            var lowPriority = new List<string>();
+            var steamRoots = GetSteamRoots();
+
+            // Read libraryfolders.vdf from all detected Steam roots to discover custom libraries
+            var libraryRoots = new HashSet<string>(steamRoots, StringComparer.OrdinalIgnoreCase);
+            foreach (var root in steamRoots)
             {
-                steamRoots.Add($@"{d}:\Program Files (x86)\Steam");
-                steamRoots.Add($@"{d}:\Program Files\Steam");
-                steamRoots.Add($@"{d}:\Steam");
-                steamRoots.Add($@"{d}:\SteamLibrary");
-                steamRoots.Add($@"{d}:\Games\Steam");
+                string vdfPath1 = Path.Combine(root, "steamapps", "libraryfolders.vdf");
+                string vdfPath2 = Path.Combine(root, "config", "libraryfolders.vdf");
+                foreach (var vdf in new[] { vdfPath1, vdfPath2 })
+                {
+                    if (File.Exists(vdf))
+                    {
+                        try
+                        {
+                            string vdfContent = File.ReadAllText(vdf);
+                            var pathMatches = Regex.Matches(vdfContent, @"""path""\s+""([^""]+)""", RegexOptions.IgnoreCase);
+                            foreach (Match m in pathMatches)
+                            {
+                                string p = m.Groups[1].Value.Replace(@"\\", @"\");
+                                if (Directory.Exists(p)) libraryRoots.Add(p);
+                            }
+                        }
+                        catch { }
+                    }
+                }
             }
 
-            // 3. Search userdata folders for CS2 AppID (730)
-            foreach (var root in steamRoots)
+            // 1. Userdata folders for CS2 AppID (730) - highest priority (real player convars)
+            foreach (var root in libraryRoots)
             {
                 string userdata = Path.Combine(root, "userdata");
                 if (Directory.Exists(userdata))
                 {
                     try
                     {
-                        var userDirs = Directory.GetDirectories(userdata);
-                        foreach (var uDir in userDirs)
+                        foreach (var uDir in Directory.GetDirectories(userdata))
                         {
                             string cs2CfgDir = Path.Combine(uDir, "730", "local", "cfg");
                             if (Directory.Exists(cs2CfgDir))
                             {
-                                list.Add(Path.Combine(cs2CfgDir, "cs2_user_convars.vcfg"));
-                                list.Add(Path.Combine(cs2CfgDir, "cs2_machine_convars.vcfg"));
-                                list.Add(Path.Combine(cs2CfgDir, "cs2_user_keys.vcfg"));
+                                try
+                                {
+                                    foreach (var f in Directory.GetFiles(cs2CfgDir, "*convars*.vcfg")) highPriority.Add(f);
+                                    foreach (var f in Directory.GetFiles(cs2CfgDir, "*.cfg")) mediumPriority.Add(f);
+                                }
+                                catch { }
+                            }
+
+                            string remoteDir = Path.Combine(uDir, "730", "remote");
+                            if (Directory.Exists(remoteDir))
+                            {
+                                try
+                                {
+                                    foreach (var f in Directory.GetFiles(remoteDir, "*convars*.vcfg")) highPriority.Add(f);
+                                    foreach (var f in Directory.GetFiles(remoteDir, "*.cfg")) mediumPriority.Add(f);
+                                    string remoteCfg = Path.Combine(remoteDir, "cfg");
+                                    if (Directory.Exists(remoteCfg))
+                                    {
+                                        foreach (var f in Directory.GetFiles(remoteCfg, "*convars*.vcfg")) highPriority.Add(f);
+                                        foreach (var f in Directory.GetFiles(remoteCfg, "*.cfg")) mediumPriority.Add(f);
+                                    }
+                                }
+                                catch { }
                             }
                         }
                     }
                     catch { }
                 }
 
-                // Search game common cfg
+                // 2. Game common cfg: prioritize user autoexec.cfg, skip Valve default configs
                 string gameCfgDir = Path.Combine(root, "steamapps", "common", "Counter-Strike Global Offensive", "game", "csgo", "cfg");
                 if (Directory.Exists(gameCfgDir))
                 {
-                    list.Add(Path.Combine(gameCfgDir, "autoexec.cfg"));
-                    list.Add(Path.Combine(gameCfgDir, "cs2_user_convars.vcfg"));
-                    list.Add(Path.Combine(gameCfgDir, "config.cfg"));
+                    try
+                    {
+                        foreach (var f in Directory.GetFiles(gameCfgDir, "*.cfg").Concat(Directory.GetFiles(gameCfgDir, "*.vcfg")))
+                        {
+                            string fn = Path.GetFileName(f);
+                            if (IgnoredDefaultConfigs.Contains(fn) ||
+                                fn.StartsWith("gamemode_", StringComparison.OrdinalIgnoreCase) ||
+                                fn.StartsWith("controller_", StringComparison.OrdinalIgnoreCase) ||
+                                fn.StartsWith("op0", StringComparison.OrdinalIgnoreCase))
+                                continue;
+
+                            if (fn.Equals("autoexec.cfg", StringComparison.OrdinalIgnoreCase))
+                                mediumPriority.Add(f);
+                            else
+                                lowPriority.Add(f);
+                        }
+                    }
+                    catch { }
                 }
             }
 
-            // Sort by LastWriteTime descending (most recent first)
-            return list.Where(File.Exists)
-                       .OrderByDescending(f => File.GetLastWriteTime(f))
-                       .ToList();
+            static IEnumerable<string> SortDistinct(IEnumerable<string> files) =>
+                files.Where(File.Exists)
+                     .Distinct(StringComparer.OrdinalIgnoreCase)
+                     .OrderByDescending(File.GetLastWriteTime);
+
+            return SortDistinct(highPriority)
+                .Concat(SortDistinct(mediumPriority))
+                .Concat(SortDistinct(lowPriority))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
         }
+
+        private static readonly Regex SensLineRegex = new(
+            @"(?<![a-zA-Z0-9_])""?sensitivity""?(?![a-zA-Z0-9_])\s+""?((?:\d+\.?\d*|\.\d+))""?",
+            RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+        private static readonly Regex YawLineRegex = new(
+            @"(?<![a-zA-Z0-9_])""?m_yaw""?(?![a-zA-Z0-9_])\s+""?((?:\d+\.?\d*|\.\d+))""?",
+            RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
         public static CS2ConfigImportResult ParseConfigFile(string filePath)
         {
             try
             {
-                string content = File.ReadAllText(filePath);
+                string[] lines = File.ReadAllLines(filePath);
 
-                // Look for "sensitivity" "<value>" or sensitivity <value>
-                var sensMatch = Regex.Match(content, @"[""']?sensitivity[""']?\s+[""']?([0-9]+(?:\.[0-9]+)?)[""']?", RegexOptions.IgnoreCase);
-                var yawMatch = Regex.Match(content, @"[""']?m_yaw[""']?\s+[""']?([0-9]+(?:\.[0-9]+)?)[""']?", RegexOptions.IgnoreCase);
+                float? foundSens = null;
+                float? foundYaw = null;
 
-                if (sensMatch.Success && float.TryParse(sensMatch.Groups[1].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out float sens))
+                // Scan line-by-line stripping // comments; last uncommented assignment wins (Source 2 behavior)
+                foreach (var rawLine in lines)
                 {
-                    float yaw = 0.022f;
-                    if (yawMatch.Success && float.TryParse(yawMatch.Groups[1].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out float parsedYaw))
+                    string line = rawLine;
+                    int commentIdx = line.IndexOf("//", StringComparison.Ordinal);
+                    if (commentIdx >= 0) line = line[..commentIdx];
+                    if (string.IsNullOrWhiteSpace(line)) continue;
+
+                    var sm = SensLineRegex.Match(line);
+                    if (sm.Success && float.TryParse(sm.Groups[1].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out float parsedSens))
                     {
-                        yaw = parsedYaw;
+                        if (parsedSens >= 0.01f && parsedSens <= 50.0f)
+                            foundSens = parsedSens;
                     }
+
+                    var ym = YawLineRegex.Match(line);
+                    if (ym.Success && float.TryParse(ym.Groups[1].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out float parsedYaw))
+                    {
+                        if (parsedYaw >= 0.0001f && parsedYaw <= 1.0f)
+                            foundYaw = parsedYaw;
+                    }
+                }
+
+                if (foundSens.HasValue)
+                {
+                    float sens = foundSens.Value;
+                    float yaw = foundYaw ?? 0.022f;
 
                     return new CS2ConfigImportResult
                     {
@@ -135,7 +395,7 @@ namespace LJTrainer.Core
                         Sensitivity = sens,
                         YawFactor = yaw,
                         SourceFilePath = filePath,
-                        Message = $"Успешно импортировано из {Path.GetFileName(filePath)}: Sens {sens:F2}, m_yaw {yaw:F3}"
+                        Message = Loc.T($"Imported: Sens {sens:F2}, m_yaw {yaw:F3} ({Path.GetFileName(filePath)})", $"Успешно импортировано: Sens {sens:F2}, m_yaw {yaw:F3} ({Path.GetFileName(filePath)})")
                     };
                 }
             }
@@ -144,14 +404,14 @@ namespace LJTrainer.Core
                 return new CS2ConfigImportResult
                 {
                     Success = false,
-                    Message = $"Ошибка чтения файла: {ex.Message}"
+                    Message = Loc.T($"File read error: {ex.Message}", $"Ошибка чтения файла: {ex.Message}")
                 };
             }
 
             return new CS2ConfigImportResult
             {
                 Success = false,
-                Message = "Параметр sensitivity не найден в файле."
+                Message = Loc.T($"Parameter sensitivity not found in {Path.GetFileName(filePath)}.", $"Параметр sensitivity не найден в {Path.GetFileName(filePath)}.")
             };
         }
 
@@ -160,35 +420,21 @@ namespace LJTrainer.Core
             if (string.IsNullOrWhiteSpace(nick)) return "Player";
             string s = nick.Trim();
 
-            // Unescape any escaped unicode \u0410...
-            try
+            // Targeted unicode escape decoding (\uXXXX only, does not corrupt literal backslashes)
+            if (s.Contains(@"\u", StringComparison.Ordinal))
             {
-                if (s.Contains(@"\u"))
-                {
-                    s = Regex.Unescape(s);
-                }
+                s = Regex.Replace(s, @"\\u([0-9a-fA-F]{4})", m =>
+                    ((char)Convert.ToInt32(m.Groups[1].Value, 16)).ToString());
             }
-            catch { }
 
-            // Detect and fix UTF-8 decoded as ISO-8859-1 / Windows-1252 (Mojibake starting with Ð / Ñ / â)
-            if (s.Contains("Ð") || s.Contains("Ñ") || s.Contains("â") || s.Contains("ã") || s.Contains("Ã"))
+            // Detect and fix UTF-8 decoded as ISO-8859-1 (Mojibake starting with Ð / Ñ / â / Ã)
+            if (s.Contains('Ð') || s.Contains('Ñ') || s.Contains('â') || s.Contains('ã') || s.Contains('Ã'))
             {
                 try
                 {
-                    byte[] bytes = System.Text.Encoding.GetEncoding("ISO-8859-1").GetBytes(s);
+                    byte[] bytes = System.Text.Encoding.Latin1.GetBytes(s);
                     string fixedStr = System.Text.Encoding.UTF8.GetString(bytes);
-                    if (!string.IsNullOrWhiteSpace(fixedStr) && !fixedStr.Contains("?") && !fixedStr.Contains(""))
-                    {
-                        s = fixedStr;
-                    }
-                }
-                catch { }
-
-                try
-                {
-                    byte[] bytes = System.Text.Encoding.GetEncoding(1252).GetBytes(s);
-                    string fixedStr = System.Text.Encoding.UTF8.GetString(bytes);
-                    if (!string.IsNullOrWhiteSpace(fixedStr) && !fixedStr.Contains("?") && !fixedStr.Contains(""))
+                    if (!string.IsNullOrWhiteSpace(fixedStr) && !fixedStr.Contains('\uFFFD'))
                     {
                         s = fixedStr;
                     }
@@ -202,17 +448,11 @@ namespace LJTrainer.Core
 
         public static string? DetectLocalSteamPersonaName()
         {
-            var steamRoots = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
             if (OperatingSystem.IsWindows())
             {
                 try
                 {
                     using var key = Registry.CurrentUser.OpenSubKey(@"Software\Valve\Steam");
-                    if (key?.GetValue("SteamPath") is string regPath && !string.IsNullOrEmpty(regPath))
-                    {
-                        steamRoots.Add(regPath.Replace('/', '\\'));
-                    }
                     if (key?.GetValue("LastGameNameUsed") is string lastGameName && !string.IsNullOrWhiteSpace(lastGameName))
                     {
                         return SanitizeNick(lastGameName);
@@ -221,44 +461,25 @@ namespace LJTrainer.Core
                 catch { }
             }
 
-            string[] standardDrives = { "C", "D", "E", "F", "G", "W" };
-            foreach (var d in standardDrives)
-            {
-                steamRoots.Add($@"{d}:\Program Files (x86)\Steam");
-                steamRoots.Add($@"{d}:\Program Files\Steam");
-                steamRoots.Add($@"{d}:\Steam");
-                steamRoots.Add($@"{d}:\SteamLibrary");
-            }
-
-            foreach (var root in steamRoots)
+            foreach (var root in GetSteamRoots())
             {
                 string loginUsersPath = Path.Combine(root, "config", "loginusers.vdf");
                 if (File.Exists(loginUsersPath))
                 {
                     try
                     {
-                        byte[] bytes = File.ReadAllBytes(loginUsersPath);
-                        string content = System.Text.Encoding.UTF8.GetString(bytes);
-
-                        var matches = Regex.Matches(content, @"""(765611\d+)""\s*\{([^}]+)\}", RegexOptions.Singleline);
-                        
+                        string content = File.ReadAllText(loginUsersPath, System.Text.Encoding.UTF8);
+                        var users = ParseLoginUsersVdf(content);
                         string? mostRecentName = null;
                         string? firstName = null;
 
-                        foreach (Match m in matches)
+                        foreach (var (_, persona, _, isMostRecent) in users)
                         {
-                            string block = m.Groups[2].Value;
-                            var pMatch = Regex.Match(block, @"""PersonaName""\s*""([^""]+)""", RegexOptions.IgnoreCase);
-                            if (pMatch.Success && !string.IsNullOrWhiteSpace(pMatch.Groups[1].Value))
+                            if (!string.IsNullOrWhiteSpace(persona))
                             {
-                                string name = SanitizeNick(pMatch.Groups[1].Value);
-                                if (firstName == null) firstName = name;
-
-                                if (block.Contains("\"MostRecent\"\t\t\"1\"") || block.Contains("\"MostRecent\" \"1\"") ||
-                                    block.Contains("\"AutoLogin\"\t\t\"1\"") || block.Contains("\"AutoLogin\" \"1\""))
-                                {
-                                    mostRecentName = name;
-                                }
+                                string name = SanitizeNick(persona);
+                                firstName ??= name;
+                                if (isMostRecent) mostRecentName = name;
                             }
                         }
 
@@ -274,31 +495,9 @@ namespace LJTrainer.Core
 
         public static string? DetectLocalSteamId64(string? preferredNick = null)
         {
-            var steamRoots = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var steamRoots = GetSteamRoots();
 
-            if (OperatingSystem.IsWindows())
-            {
-                try
-                {
-                    using var key = Registry.CurrentUser.OpenSubKey(@"Software\Valve\Steam");
-                    if (key?.GetValue("SteamPath") is string regPath && !string.IsNullOrEmpty(regPath))
-                    {
-                        steamRoots.Add(regPath.Replace('/', '\\'));
-                    }
-                }
-                catch { }
-            }
-
-            string[] standardDrives = { "C", "D", "E", "F", "G" };
-            foreach (var d in standardDrives)
-            {
-                steamRoots.Add($@"{d}:\Program Files (x86)\Steam");
-                steamRoots.Add($@"{d}:\Program Files\Steam");
-                steamRoots.Add($@"{d}:\Steam");
-                steamRoots.Add($@"{d}:\SteamLibrary");
-            }
-
-            // 1. Check Steam config\loginusers.vdf for exact PersonaName match or MostRecent=1 / AutoLogin=1
+            // 1. Check Steam config\loginusers.vdf for exact PersonaName match or MostRecent / AllowAutoLogin
             foreach (var root in steamRoots)
             {
                 string loginUsersPath = Path.Combine(root, "config", "loginusers.vdf");
@@ -306,44 +505,37 @@ namespace LJTrainer.Core
                 {
                     try
                     {
-                        string content = File.ReadAllText(loginUsersPath);
-                        // Regex match all user blocks
-                        var matches = Regex.Matches(content, @"""(765611\d+)""\s*\{([^}]+)\}", RegexOptions.Singleline);
-                        
+                        string content = File.ReadAllText(loginUsersPath, System.Text.Encoding.UTF8);
+                        var users = ParseLoginUsersVdf(content);
+
+                        string? exactMatchSid = null;
+                        string? partialMatchSid = null;
                         string? mostRecentSid = null;
-                        string? personaMatchedSid = null;
 
-                        foreach (Match m in matches)
+                        foreach (var (sid, rawPersona, _, isMostRecent) in users)
                         {
-                            string sid = m.Groups[1].Value;
-                            string block = m.Groups[2].Value;
+                            string persona = string.IsNullOrWhiteSpace(rawPersona) ? "" : SanitizeNick(rawPersona);
 
-                            var pMatch = Regex.Match(block, @"""PersonaName""\s*""([^""]+)""", RegexOptions.IgnoreCase);
-                            string persona = pMatch.Success ? pMatch.Groups[1].Value : "";
-
-                            // If preferredNick is given, match exact PersonaName
                             if (!string.IsNullOrEmpty(preferredNick) && !string.IsNullOrEmpty(persona))
                             {
-                                if (persona.Equals(preferredNick, StringComparison.OrdinalIgnoreCase) ||
-                                    preferredNick.Contains(persona, StringComparison.OrdinalIgnoreCase) ||
-                                    persona.Contains(preferredNick, StringComparison.OrdinalIgnoreCase))
+                                if (persona.Equals(preferredNick, StringComparison.OrdinalIgnoreCase))
                                 {
-                                    personaMatchedSid = sid;
+                                    exactMatchSid = sid;
+                                }
+                                else if (preferredNick.Length >= 3 && persona.Length >= 3 &&
+                                         (preferredNick.Contains(persona, StringComparison.OrdinalIgnoreCase) ||
+                                          persona.Contains(preferredNick, StringComparison.OrdinalIgnoreCase)))
+                                {
+                                    partialMatchSid ??= sid;
                                 }
                             }
 
-                            if (block.Contains("\"MostRecent\"\t\t\"1\"") || block.Contains("\"MostRecent\" \"1\"") ||
-                                block.Contains("\"AutoLogin\"\t\t\"1\"") || block.Contains("\"AutoLogin\" \"1\""))
-                            {
-                                mostRecentSid = sid;
-                            }
+                            if (isMostRecent) mostRecentSid = sid;
                         }
 
-                        if (!string.IsNullOrEmpty(personaMatchedSid))
-                            return personaMatchedSid;
-
-                        if (!string.IsNullOrEmpty(mostRecentSid))
-                            return mostRecentSid;
+                        if (!string.IsNullOrEmpty(exactMatchSid)) return exactMatchSid;
+                        if (!string.IsNullOrEmpty(partialMatchSid)) return partialMatchSid;
+                        if (!string.IsNullOrEmpty(mostRecentSid)) return mostRecentSid;
                     }
                     catch { }
                 }
@@ -357,12 +549,10 @@ namespace LJTrainer.Core
                 {
                     try
                     {
-                        var userDirs = Directory.GetDirectories(userdata);
-                        var orderedDirs = userDirs
+                        var orderedDirs = Directory.GetDirectories(userdata)
                             .Select(d => new DirectoryInfo(d))
                             .Where(d => uint.TryParse(d.Name, out uint aid) && aid > 0)
-                            .OrderByDescending(d => d.LastWriteTime)
-                            .ToList();
+                            .OrderByDescending(d => d.LastWriteTime);
 
                         foreach (var dir in orderedDirs)
                         {

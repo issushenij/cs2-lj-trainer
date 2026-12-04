@@ -1,10 +1,10 @@
 using System;
 using System.Diagnostics;
 using System.IO;
-using System.IO.Compression;
 using System.Net.Http;
 using System.Reflection;
 using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace LJTrainer.Core
@@ -48,39 +48,46 @@ namespace LJTrainer.Core
             return "v1.1.7";
         }
 
-        public static bool IsChecking { get; private set; } = false;
+        private static readonly HttpClient _apiClient = CreateClient(TimeSpan.FromSeconds(10));
+        private static readonly HttpClient _downloadClient = CreateClient(TimeSpan.FromMinutes(10));
+
+        private static HttpClient CreateClient(TimeSpan timeout)
+        {
+            var c = new HttpClient { Timeout = timeout };
+            c.DefaultRequestHeaders.Add("User-Agent", "CS2-LJTrainer-App");
+            return c;
+        }
+
+        private static int _checkingFlag = 0;
+        private static int _downloadingFlag = 0;
+
+        public static bool IsChecking => Volatile.Read(ref _checkingFlag) == 1;
         public static bool UpdateAvailable { get; private set; } = false;
         public static bool ShowUpdatePrompt { get; set; } = false;
-        public static bool IsDownloading { get; private set; } = false;
+        public static bool IsDownloading => Volatile.Read(ref _downloadingFlag) == 1;
         public static float DownloadProgress { get; private set; } = 0f;
         public static string StatusMessage { get; private set; } = "";
         public static GitHubReleaseInfo? LatestRelease { get; private set; } = null;
 
         public static async Task CheckForUpdatesAsync(bool silent = true)
         {
-            if (IsChecking) return;
-            IsChecking = true;
-            if (!silent) StatusMessage = "Проверка обновлений...";
+            if (Interlocked.Exchange(ref _checkingFlag, 1) == 1) return;
+            if (!silent) StatusMessage = Loc.T("Checking for updates...", "Проверка обновлений...");
 
             try
             {
-                using var client = new HttpClient();
-                client.DefaultRequestHeaders.Add("User-Agent", "CS2-LJTrainer-App");
-                client.Timeout = TimeSpan.FromSeconds(8);
-
-                var response = await client.GetAsync(ApiUrl);
+                using var response = await _apiClient.GetAsync(ApiUrl);
                 if (response.IsSuccessStatusCode)
                 {
                     string json = await response.Content.ReadAsStringAsync();
                     using var doc = JsonDocument.Parse(json);
                     var root = doc.RootElement;
 
-                    string tag = root.GetProperty("tag_name").GetString() ?? "";
+                    string tag = root.TryGetProperty("tag_name", out var tEl) ? (tEl.GetString() ?? "") : "";
                     string name = root.TryGetProperty("name", out var nEl) ? (nEl.GetString() ?? tag) : tag;
                     string body = root.TryGetProperty("body", out var bEl) ? (bEl.GetString() ?? "") : "";
                     string htmlUrl = root.TryGetProperty("html_url", out var hEl) ? (hEl.GetString() ?? "") : "";
 
-                    string downloadUrl = "";
                     string exeDownloadUrl = "";
                     long size = 0;
 
@@ -88,26 +95,18 @@ namespace LJTrainer.Core
                     {
                         foreach (var asset in assetsEl.EnumerateArray())
                         {
-                            string aName = asset.GetProperty("name").GetString() ?? "";
-                            string aUrl = asset.GetProperty("browser_download_url").GetString() ?? "";
+                            string aName = asset.TryGetProperty("name", out var anEl) ? (anEl.GetString() ?? "") : "";
+                            string aUrl = asset.TryGetProperty("browser_download_url", out var auEl) ? (auEl.GetString() ?? "") : "";
                             long aSize = asset.TryGetProperty("size", out var sEl) ? sEl.GetInt64() : 0;
 
-                            if (aName.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
-                            {
-                                downloadUrl = aUrl;
-                                size = aSize;
-                            }
-                            else if (aName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                            // Strictly accept standalone .exe assets only (never overwrite exe with raw .zip)
+                            if (aName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrEmpty(aUrl))
                             {
                                 exeDownloadUrl = aUrl;
-                                if (string.IsNullOrEmpty(downloadUrl)) size = aSize;
+                                size = aSize;
+                                break;
                             }
                         }
-                    }
-
-                    if (string.IsNullOrEmpty(downloadUrl) && !string.IsNullOrEmpty(exeDownloadUrl))
-                    {
-                        downloadUrl = exeDownloadUrl;
                     }
 
                     LatestRelease = new GitHubReleaseInfo
@@ -116,7 +115,7 @@ namespace LJTrainer.Core
                         Name = name,
                         Body = body,
                         HtmlUrl = htmlUrl,
-                        DownloadUrl = downloadUrl,
+                        DownloadUrl = exeDownloadUrl,
                         ExeDownloadUrl = exeDownloadUrl,
                         SizeBytes = size
                     };
@@ -125,27 +124,27 @@ namespace LJTrainer.Core
                     {
                         UpdateAvailable = true;
                         ShowUpdatePrompt = true;
-                        StatusMessage = $"Доступна новая версия: {tag}";
+                        StatusMessage = Loc.T($"New version available: {tag}", $"Доступна новая версия: {tag}");
                     }
                     else
                     {
                         UpdateAvailable = false;
-                        if (!silent) StatusMessage = "У вас установлена последняя версия!";
+                        if (!silent) StatusMessage = Loc.T("You are on the latest version.", "У вас установлена последняя версия!");
                     }
                 }
                 else
                 {
-                    if (!silent) StatusMessage = "Не удалось проверить обновления.";
+                    if (!silent) StatusMessage = Loc.T("Failed to check for updates.", "Не удалось проверить обновления.");
                 }
             }
             catch (Exception ex)
             {
-                if (!silent) StatusMessage = "Ошибка соединения при проверке.";
+                if (!silent) StatusMessage = Loc.T("Connection error while checking updates.", "Ошибка соединения при проверке.");
                 Debug.WriteLine($"[UpdateManager] Check failed: {ex.Message}");
             }
             finally
             {
-                IsChecking = false;
+                Volatile.Write(ref _checkingFlag, 0);
             }
         }
 
@@ -158,13 +157,16 @@ namespace LJTrainer.Core
                 string r = remoteTag.Trim().TrimStart('v', 'V').Trim();
                 string c = currentTag.Trim().TrimStart('v', 'V').Trim();
 
-                if (string.Equals(r, c, StringComparison.OrdinalIgnoreCase))
-                {
-                    return false;
-                }
+                if (string.Equals(r, c, StringComparison.OrdinalIgnoreCase)) return false;
 
-                var rParts = r.Split(new[] { '.', '-', '_' }, StringSplitOptions.RemoveEmptyEntries);
-                var cParts = c.Split(new[] { '.', '-', '_' }, StringSplitOptions.RemoveEmptyEntries);
+                // Split SemVer core version and optional pre-release suffix
+                string rCore = r.Split('-', 2)[0];
+                string cCore = c.Split('-', 2)[0];
+                bool rIsPre = r.Contains('-');
+                bool cIsPre = c.Contains('-');
+
+                var rParts = rCore.Split('.', StringSplitOptions.RemoveEmptyEntries);
+                var cParts = cCore.Split('.', StringSplitOptions.RemoveEmptyEntries);
                 int maxLen = Math.Max(rParts.Length, cParts.Length);
 
                 for (int i = 0; i < maxLen; i++)
@@ -176,6 +178,8 @@ namespace LJTrainer.Core
                     if (rNum < cNum) return false;
                 }
 
+                // Same numeric version: stable release > pre-release
+                if (!rIsPre && cIsPre) return true;
                 return false;
             }
             catch
@@ -186,24 +190,26 @@ namespace LJTrainer.Core
 
         public static async Task PerformInAppUpdateAsync()
         {
-            if (LatestRelease == null || string.IsNullOrEmpty(LatestRelease.DownloadUrl) || IsDownloading) return;
+            if (LatestRelease == null || string.IsNullOrEmpty(LatestRelease.ExeDownloadUrl))
+            {
+                StatusMessage = Loc.T("No .exe asset found in release.", "В релизе не найден исполняемый файл .exe.");
+                return;
+            }
+            if (Interlocked.Exchange(ref _downloadingFlag, 1) == 1) return;
 
-            IsDownloading = true;
             DownloadProgress = 0.05f;
-            StatusMessage = "Скачивание обновления...";
+            StatusMessage = Loc.T("Downloading update...", "Скачивание обновления...");
 
             string appDir = AppDomain.CurrentDomain.BaseDirectory;
             string tempDir = Path.Combine(Path.GetTempPath(), "LJTrainer_Update_" + Guid.NewGuid().ToString("N")[..8]);
             Directory.CreateDirectory(tempDir);
 
-            string downloadPath = Path.Combine(tempDir, "update_package" + (LatestRelease.DownloadUrl.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) ? ".zip" : ".exe"));
+            string downloadPath = Path.Combine(tempDir, "LJTrainer_update.exe");
 
             try
             {
-                using (var client = new HttpClient())
+                using (var response = await _downloadClient.GetAsync(LatestRelease.ExeDownloadUrl, HttpCompletionOption.ResponseHeadersRead))
                 {
-                    client.DefaultRequestHeaders.Add("User-Agent", "CS2-LJTrainer-App");
-                    using var response = await client.GetAsync(LatestRelease.DownloadUrl, HttpCompletionOption.ResponseHeadersRead);
                     response.EnsureSuccessStatusCode();
 
                     long totalBytes = response.Content.Headers.ContentLength ?? (LatestRelease.SizeBytes > 0 ? LatestRelease.SizeBytes : -1);
@@ -224,24 +230,38 @@ namespace LJTrainer.Core
                             DownloadProgress = Math.Clamp((float)totalRead / totalBytes, 0.05f, 0.95f);
                         }
                     }
+
+                    if (totalBytes > 0 && totalRead < totalBytes)
+                    {
+                        throw new IOException(Loc.T("Download interrupted before completion.", "Загрузка оборвалась не полностью."));
+                    }
+                }
+
+                // Verify PE executable header ('M', 'Z') before replacing running binary
+                byte[] magic = new byte[2];
+                using (var checkFs = new FileStream(downloadPath, FileMode.Open, FileAccess.Read))
+                {
+                    if (checkFs.Length < 65536 || checkFs.Read(magic, 0, 2) < 2 || magic[0] != (byte)'M' || magic[1] != (byte)'Z')
+                    {
+                        throw new InvalidDataException(Loc.T("Downloaded file is not a valid Windows PE .exe.", "Скачанный файл не является корректным Windows PE .exe."));
+                    }
                 }
 
                 DownloadProgress = 0.98f;
-                StatusMessage = "Подготовка к перезапуску...";
+                StatusMessage = Loc.T("Preparing to restart...", "Подготовка к перезапуску...");
 
-                // Ensure user profile is completely flushed and saved before updating
                 UserProfile.Save();
                 AppConfig.Save();
 
-                string currentExe = Process.GetCurrentProcess().MainModule?.FileName ?? Path.Combine(appDir, "LJTrainer.exe");
-                int currentPid = Process.GetCurrentProcess().Id;
+                string currentExe = Environment.ProcessPath ?? Path.Combine(appDir, "LJTrainer.exe");
+                int currentPid = Environment.ProcessId;
 
-                // Create self-contained updater script in temp directory
                 string updaterPsPath = Path.Combine(tempDir, "apply_update.ps1");
                 string psScript = $@"
 $pidToWait = {currentPid}
 $targetExe = '{currentExe.Replace("'", "''")}'
 $sourceExe = '{downloadPath.Replace("'", "''")}'
+$tempDir   = '{tempDir.Replace("'", "''")}'
 
 try {{
     $p = Get-Process -Id $pidToWait -ErrorAction SilentlyContinue
@@ -266,6 +286,9 @@ for ($i = 0; $i -lt 10; $i++) {{
 if ($copied) {{
     Start-Process -FilePath $targetExe -WorkingDirectory (Split-Path -Path $targetExe -Parent)
 }}
+
+Start-Sleep -Milliseconds 1000
+Remove-Item -Path $tempDir -Recurse -Force -ErrorAction SilentlyContinue
 ";
                 File.WriteAllText(updaterPsPath, psScript, System.Text.Encoding.UTF8);
 
@@ -279,13 +302,18 @@ if ($copied) {{
                 };
 
                 Process.Start(psi);
+
+                // Cleanly dispose tray icon and console watcher before exiting
+                CS2ConsoleWatcher.StopWatching();
+                TrayManager.Dispose();
                 Environment.Exit(0);
             }
             catch (Exception ex)
             {
-                IsDownloading = false;
-                StatusMessage = "Ошибка установки обновления: " + ex.Message;
+                Volatile.Write(ref _downloadingFlag, 0);
+                StatusMessage = Loc.T("Update install error: ", "Ошибка установки обновления: ") + ex.Message;
                 Debug.WriteLine($"[UpdateManager] Update failed: {ex}");
+                try { if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true); } catch { }
             }
         }
     }
